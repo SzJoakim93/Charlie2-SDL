@@ -1,6 +1,32 @@
 #include "data_file.h"
 
+#include <stdlib.h>
 #include <string.h>
+
+static int read_source_byte(const uint8_t *input, size_t input_size,
+	size_t *cursor, uint8_t *value)
+{
+	if (*cursor >= input_size) {
+		return 0;
+	}
+	*value = input[*cursor];
+	*cursor += 1;
+	return 1;
+}
+
+static int read_source_u16(const uint8_t *input, size_t input_size,
+	size_t *cursor, uint16_t *value)
+{
+	uint8_t low;
+	uint8_t high;
+
+	if (!read_source_byte(input, input_size, cursor, &low) ||
+		!read_source_byte(input, input_size, cursor, &high)) {
+		return 0;
+	}
+	*value = (uint16_t)(low | ((uint16_t)high << 8));
+	return 1;
+}
 
 static uint16_t read_little_endian_u16(const uint8_t *bytes)
 {
@@ -59,7 +85,7 @@ DataSegmentKind data_segment_kind(uint8_t record_id)
 int data_record_index_entry_parse(const uint8_t *bytes, size_t length,
 	DataRecordIndexEntry *entry)
 {
-	if (bytes == NULL || entry == NULL || length < 8) {
+	if (bytes == NULL || entry == NULL || length < DATA_INDEX_ENTRY_SIZE) {
 		return 0;
 	}
 	entry->offset = (uint32_t)bytes[0] |
@@ -69,6 +95,309 @@ int data_record_index_entry_parse(const uint8_t *bytes, size_t length,
 	entry->stored_size = read_little_endian_u16(bytes + 4);
 	entry->checksum = read_little_endian_u16(bytes + 6);
 	return 1;
+}
+
+int data_archive_open(DataArchive *archive, const char *path,
+	const DataRecordIndexEntry *entries, size_t entry_count)
+{
+	uint64_t next_offset = 0;
+	size_t index;
+	FILE *file;
+	long file_size;
+
+	if (archive == NULL || path == NULL || entries == NULL ||
+		entry_count != DATA_RECORD_COUNT) {
+		return 0;
+	}
+	memset(archive, 0, sizeof(*archive));
+	file = fopen(path, "rb");
+	if (file == NULL) {
+		return 0;
+	}
+	if (fseek(file, 0, SEEK_END) != 0 ||
+		(file_size = ftell(file)) < 0 ||
+		fseek(file, 0, SEEK_SET) != 0) {
+		fclose(file);
+		return 0;
+	}
+	for (index = 0; index < entry_count; index++) {
+		if (entries[index].offset != next_offset ||
+			next_offset > (uint64_t)file_size ||
+			entries[index].stored_size >
+				(uint64_t)file_size - next_offset) {
+			fclose(file);
+			return 0;
+		}
+		next_offset += entries[index].stored_size;
+	}
+	if (next_offset != (uint64_t)file_size) {
+		fclose(file);
+		return 0;
+	}
+	memcpy(archive->entries, entries,
+		DATA_RECORD_COUNT * sizeof(archive->entries[0]));
+	archive->file = file;
+	archive->file_size = file_size;
+	return 1;
+}
+
+void data_archive_close(DataArchive *archive)
+{
+	if (archive == NULL) {
+		return;
+	}
+	if (archive->file != NULL) {
+		fclose(archive->file);
+	}
+	memset(archive, 0, sizeof(*archive));
+}
+
+int data_archive_read_record(DataArchive *archive, uint8_t record_id,
+	uint8_t **stored_data, size_t *stored_size)
+{
+	const DataRecordIndexEntry *entry;
+	uint8_t *bytes;
+	uint16_t checksum = 0;
+	size_t index;
+
+	if (stored_data != NULL) {
+		*stored_data = NULL;
+	}
+	if (stored_size != NULL) {
+		*stored_size = 0;
+	}
+	if (archive == NULL || archive->file == NULL ||
+		record_id >= DATA_RECORD_COUNT || stored_data == NULL ||
+		stored_size == NULL) {
+		return 0;
+	}
+	entry = &archive->entries[record_id];
+	if ((uint64_t)entry->offset > (uint64_t)archive->file_size ||
+		entry->stored_size >
+			(uint64_t)archive->file_size - entry->offset ||
+		fseek(archive->file, (long)entry->offset, SEEK_SET) != 0) {
+		return 0;
+	}
+	bytes = (uint8_t *)malloc(entry->stored_size == 0 ? 1 :
+		(size_t)entry->stored_size);
+	if (bytes == NULL) {
+		return 0;
+	}
+	if (fread(bytes, 1, entry->stored_size, archive->file) !=
+			entry->stored_size) {
+		free(bytes);
+		return 0;
+	}
+	for (index = 0; index < entry->stored_size; index++) {
+		checksum = (uint16_t)((checksum << 1) ^ bytes[index]);
+	}
+	if (checksum != entry->checksum) {
+		free(bytes);
+		return 0;
+	}
+	*stored_data = bytes;
+	*stored_size = entry->stored_size;
+	return 1;
+}
+
+int data_decode_bytes(const uint8_t *input, size_t input_size,
+	uint8_t *output, size_t output_size, size_t *input_used)
+{
+	size_t input_cursor = 0;
+	size_t output_cursor;
+	uint8_t operation = 0xff;
+	uint8_t pattern[4] = {0, 0, 0, 0};
+	uint8_t phase = 0;
+	uint32_t remaining = 0;
+
+	if (input_used != NULL) {
+		*input_used = 0;
+	}
+	if ((input == NULL && input_size != 0) ||
+		(output == NULL && output_size != 0)) {
+		return 0;
+	}
+	for (output_cursor = 0; output_cursor < output_size; output_cursor++) {
+		uint8_t value;
+
+		if (operation == 0xff) {
+			uint8_t token;
+			uint16_t count;
+
+			if (!read_source_byte(input, input_size, &input_cursor,
+					&token)) {
+				return 0;
+			}
+			operation = token >> 5;
+			remaining = token & 0x1f;
+			if (remaining == 0) {
+				if (!read_source_u16(input, input_size, &input_cursor,
+						&count)) {
+					return 0;
+				}
+				remaining = count;
+			}
+			if (remaining == 0) {
+				return 0;
+			}
+			if (operation == 3) {
+				if (!read_source_byte(input, input_size, &input_cursor,
+						&pattern[0]) ||
+					!read_source_byte(input, input_size, &input_cursor,
+						&pattern[1])) {
+					return 0;
+				}
+				phase = 0;
+			} else if (operation == 4) {
+				size_t pattern_index;
+				for (pattern_index = 0; pattern_index < 4;
+						pattern_index++) {
+					if (!read_source_byte(input, input_size,
+							&input_cursor, &pattern[pattern_index])) {
+						return 0;
+					}
+				}
+				phase = 0;
+			} else if (operation == 2 || operation == 6) {
+				if (!read_source_byte(input, input_size, &input_cursor,
+						&pattern[0])) {
+					return 0;
+				}
+				phase = 0;
+			}
+		}
+
+		switch (operation) {
+		case 0:
+			if (!read_source_byte(input, input_size, &input_cursor, &value)) {
+				return 0;
+			}
+			break;
+		case 1:
+			value = 0;
+			break;
+		case 2:
+			value = pattern[0];
+			break;
+		case 3:
+			value = pattern[phase];
+			phase = (uint8_t)((phase + 1) & 1);
+			remaining += phase;
+			break;
+		case 4:
+			value = pattern[phase];
+			phase = (uint8_t)((phase + 1) & 3);
+			remaining += phase != 0;
+			break;
+		case 5:
+			value = 0x20;
+			break;
+		case 6:
+			if (phase != 0 &&
+				!read_source_byte(input, input_size, &input_cursor,
+					&pattern[0])) {
+				return 0;
+			}
+			phase = (uint8_t)((phase + 1) & 1);
+			remaining += phase;
+			value = pattern[0];
+			break;
+		default:
+			value = pattern[0];
+			break;
+		}
+		output[output_cursor] = value;
+		remaining -= 1;
+		if (remaining == 0) {
+			operation = 0xff;
+		}
+	}
+	if (input_used != NULL) {
+		*input_used = input_cursor;
+	}
+	return 1;
+}
+
+int data_level_load(DataArchive *archive, unsigned int level_index,
+	DataLevelData *level)
+{
+	DataLevelBundleRecordIds record_ids;
+	DataLevelData loaded;
+	uint8_t *header_bytes = NULL;
+	uint8_t *stored_map = NULL;
+	uint8_t *stored_auxiliary = NULL;
+	size_t header_size;
+	size_t stored_map_size;
+	size_t stored_auxiliary_size;
+	size_t cell_count;
+	int success = 0;
+
+	if (archive == NULL || level == NULL ||
+		!data_level_bundle_record_ids(level_index, &record_ids)) {
+		return 0;
+	}
+	memset(&loaded, 0, sizeof(loaded));
+	memset(level, 0, sizeof(*level));
+	if (!data_archive_read_record(archive, record_ids.header_record_id,
+			&header_bytes, &header_size) ||
+		header_size != 6 ||
+		!data_level_header_parse(header_bytes, header_size, &loaded.header)) {
+		goto cleanup;
+	}
+	if ((size_t)loaded.header.axis0_count >
+			SIZE_MAX / (size_t)loaded.header.axis1_count) {
+		goto cleanup;
+	}
+	cell_count = (size_t)loaded.header.axis0_count *
+		loaded.header.axis1_count;
+	if (cell_count > SIZE_MAX / 2) {
+		goto cleanup;
+	}
+	loaded.map_size = cell_count * 2;
+	loaded.auxiliary_size = loaded.header.auxiliary_decoded_size;
+	loaded.map_bytes = (uint8_t *)malloc(loaded.map_size);
+	if (loaded.map_bytes == NULL ||
+		!data_archive_read_record(archive, record_ids.map_record_id,
+			&stored_map, &stored_map_size) ||
+		!data_decode_bytes(stored_map, stored_map_size, loaded.map_bytes,
+			loaded.map_size, NULL)) {
+		goto cleanup;
+	}
+	if (loaded.auxiliary_size != 0) {
+		loaded.auxiliary_bytes =
+			(uint8_t *)malloc(loaded.auxiliary_size);
+		if (loaded.auxiliary_bytes == NULL) {
+			goto cleanup;
+		}
+	}
+	if (!data_archive_read_record(archive, record_ids.auxiliary_record_id,
+			&stored_auxiliary, &stored_auxiliary_size) ||
+		!data_decode_bytes(stored_auxiliary, stored_auxiliary_size,
+			loaded.auxiliary_bytes, loaded.auxiliary_size, NULL)) {
+		goto cleanup;
+	}
+	success = 1;
+
+cleanup:
+	free(header_bytes);
+	free(stored_map);
+	free(stored_auxiliary);
+	if (success) {
+		*level = loaded;
+	} else {
+		data_level_free(&loaded);
+	}
+	return success;
+}
+
+void data_level_free(DataLevelData *level)
+{
+	if (level == NULL) {
+		return;
+	}
+	free(level->map_bytes);
+	free(level->auxiliary_bytes);
+	memset(level, 0, sizeof(*level));
 }
 
 int data_record_view_init(uint8_t record_id,

@@ -70,6 +70,42 @@ static void test_record_and_marker_views(void)
 		sizeof(marker_bytes), &record));
 }
 
+static void test_decoder(void)
+{
+	const uint8_t input[] = {
+		0x01, 'A',
+		0x21,
+		0x42, 0x55,
+		0x62, 'B', 'C',
+		0x82, 'D', 'E', 'F', 'G',
+		0xa1,
+		0xc2, 'H', 'I'
+	};
+	const uint8_t expected[] = {
+		'A', 0,
+		0x55, 0x55,
+		'B', 'C', 'B', 'C',
+		'D', 'E', 'F', 'G', 'D', 'E', 'F', 'G',
+		' ', 'H', 'I'
+	};
+	uint8_t output[sizeof(expected)];
+	uint8_t extended_input[] = {0x20, 0x2c, 0x01};
+	uint8_t extended_output[300];
+	size_t input_used;
+	size_t index;
+
+	assert(data_decode_bytes(input, sizeof(input), output, sizeof(output),
+		&input_used));
+	assert(input_used == sizeof(input));
+	assert(memcmp(output, expected, sizeof(expected)) == 0);
+	assert(data_decode_bytes(extended_input, sizeof(extended_input),
+		extended_output, sizeof(extended_output), NULL));
+	for (index = 0; index < sizeof(extended_output); index++) {
+		assert(extended_output[index] == 0);
+	}
+	assert(!data_decode_bytes(input, 1, output, sizeof(output), NULL));
+}
+
 static void test_level_views(void)
 {
 	const uint8_t header_bytes[6] = {0xa0, 0x00, 0x70, 0x00, 0x60, 0x0d};
@@ -154,6 +190,7 @@ int main(void)
 	test_index_entry();
 	test_record_kinds_and_level_triplets();
 	test_record_and_marker_views();
+	test_decoder();
 	test_level_views();
 	test_midi_view();
 	test_image_views();

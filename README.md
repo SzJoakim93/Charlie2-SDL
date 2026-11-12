@@ -38,6 +38,30 @@ executable, so the packed original or a different game build will not work.
 
 For a headless surface/blit check, add `--self-test` before the executable path.
 
+### Recovered level viewer
+
+The free-camera viewer loads one of the 18 decoded level maps using the archive
+index embedded in the same unpacked executable:
+
+```text
+bin\Charlie2-SDL.exe --level 0 "F:\Program Files (x86)\Charlie II\charlie2-unpacked.exe"
+```
+
+By default, the archive is read from `bin\Data\data.dat` relative to the
+current working directory. Use `--data <path>` to specify another archive.
+The map is currently shown as a diagnostic cell-ID/flag color view; the
+mapping from map cells to the original tile artwork is not yet recovered, and
+there is no gameplay simulation.
+
+Use **Arrow keys** or **WASD** to pan, hold **Shift** to move faster, **Page
+Up/Page Down** to change levels, **Home** to reset the camera, and **Escape**
+or close the window to exit. To load, decode, and render all 18 maps without
+entering the viewer, run:
+
+```text
+bin\Charlie2-SDL.exe --level 0 --self-test "F:\Program Files (x86)\Charlie II\charlie2-unpacked.exe"
+```
+
 ### `data.dat` record structures
 
 The archive is 177 consecutive records. Its 8-byte little-endian index entries
@@ -63,8 +87,9 @@ Confirmed record families:
 `DataLevelHeader` calls the two dimensions `axis0_count` and `axis1_count`
 because the original code stores the decoded map transposed in its internal
 buffer. Its first dimension varies fastest in the decoded record stream.
-Records 2–3, 5–75, and 130–133 have not yet been structurally decoded and
-deliberately remain `DATA_SEGMENT_UNCLASSIFIED`; no guessed layouts are
+The SDL level viewer reads the archive and decodes the map and auxiliary
+records. Records 2–3, 5–75, and 130–133 have not yet been structurally decoded
+and deliberately remain `DATA_SEGMENT_UNCLASSIFIED`; no guessed layouts are
 assigned to them. Run `mingw32-make test-data-file` to check the parsers and
 record-family classification.
 

@@ -3,8 +3,10 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #define DATA_RECORD_COUNT 177U
+#define DATA_INDEX_ENTRY_SIZE 8U
 #define DATA_LEVEL_BUNDLE_COUNT 18U
 #define DATA_LEVEL_FIRST_RECORD 76U
 #define DATA_LEVEL_RECORD_STRIDE 3U
@@ -20,6 +22,12 @@ typedef struct {
 	uint16_t stored_size;
 	uint16_t checksum;
 } DataRecordIndexEntry;
+
+typedef struct {
+	FILE *file;
+	long file_size;
+	DataRecordIndexEntry entries[DATA_RECORD_COUNT];
+} DataArchive;
 
 typedef enum {
 	DATA_SEGMENT_UNCLASSIFIED,
@@ -70,6 +78,14 @@ typedef struct {
 } DataLevelView;
 
 typedef struct {
+	DataLevelHeader header;
+	uint8_t *map_bytes;
+	size_t map_size;
+	uint8_t *auxiliary_bytes;
+	size_t auxiliary_size;
+} DataLevelData;
+
+typedef struct {
 	uint8_t header_record_id;
 	uint8_t map_record_id;
 	uint8_t auxiliary_record_id;
@@ -106,6 +122,16 @@ typedef struct {
 DataSegmentKind data_segment_kind(uint8_t record_id);
 int data_record_index_entry_parse(const uint8_t *bytes, size_t length,
 	DataRecordIndexEntry *entry);
+int data_archive_open(DataArchive *archive, const char *path,
+	const DataRecordIndexEntry *entries, size_t entry_count);
+void data_archive_close(DataArchive *archive);
+int data_archive_read_record(DataArchive *archive, uint8_t record_id,
+	uint8_t **stored_data, size_t *stored_size);
+int data_decode_bytes(const uint8_t *input, size_t input_size,
+	uint8_t *output, size_t output_size, size_t *input_used);
+int data_level_load(DataArchive *archive, unsigned int level_index,
+	DataLevelData *level);
+void data_level_free(DataLevelData *level);
 int data_record_view_init(uint8_t record_id,
 	const DataRecordIndexEntry *index, const uint8_t *stored_data,
 	size_t stored_size, DataRecordView *record);
