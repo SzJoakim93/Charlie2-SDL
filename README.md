@@ -22,17 +22,19 @@ Charlie 2 SDL is an SDL port of **Charlie 2** by Wiering Software Software using
 
 ### Recovered sprite preview
 
-The current SDL build is a small preview of one recovered indexed sprite, not
-the playable game yet. Pass the unpacked executable used during Ghidra analysis:
+The current SDL build previews the recovered indexed sprites in profile 5
+(ten mapped sprites), not the playable game yet. Pass the unpacked executable
+used during Ghidra analysis:
 
 ```text
-bin\Charlie2-SDL.exe "F:\Program Files (x86)\Charlie II\charlie2-unpacked.exe"
+bin\Charlie2-SDL.exe --profile 5 "F:\Program Files (x86)\Charlie II\charlie2-unpacked.exe"
 ```
 
-The preview displays the sprite with its recovered palette and transparent
-pixels, enlarged 2x. Press **Escape** or close the window to exit. The preview
-uses virtual addresses from this unpacked executable, so the packed original
-or a different game build will not work.
+Omit `--profile 5` to use the same default, or select any profile from 0 to 17.
+Profile 0 shows the original single-sprite example. Sprites use the recovered
+palette and transparent pixels and are enlarged 2x. Press **Escape** or close
+the window to exit. The preview uses virtual addresses from this unpacked
+executable, so the packed original or a different game build will not work.
 
 For a headless surface/blit check, add `--self-test` before the executable path.
 
