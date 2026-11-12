@@ -38,6 +38,36 @@ executable, so the packed original or a different game build will not work.
 
 For a headless surface/blit check, add `--self-test` before the executable path.
 
+### `data.dat` record structures
+
+The archive is 177 consecutive records. Its 8-byte little-endian index entries
+(`offset`, `stored_size`, `checksum`) are embedded in the matching unpacked
+executable, not in `data.dat`. The C definitions and safe views for confirmed
+record types are in [`src/data_file.h`](./src/data_file.h); their parser
+functions are in [`src/data_file.c`](./src/data_file.c). The views for decoded
+maps and images expect the custom stream decoder's output, not stored bytes.
+The archive reader and decoder are not yet connected to the SDL preview.
+
+Confirmed record families:
+
+| Record IDs | C representation | Recovered structure |
+| ---------- | ---------------- | ------------------- |
+| 0, 176 | `DataArchiveMarker` | 10-byte `CHARLIE II` marker |
+| 1 | `DataByteSpan` | 47-byte copyright text |
+| 4 | `DataIndexedRasterView` | 172×223 8-bit raster after decoding |
+| 76–129 | `DataLevelHeader`, `DataLevelMapView`, `DataByteSpan` | 18 three-record level bundles: a 6-byte little-endian header, a decoded 16-bit cell map, and length-delimited auxiliary data |
+| 134 | `DataIndexedRasterView` | 256×64 8-bit raster after decoding |
+| 135–153 | `DataMidiFileView`, `DataMidiTrackView` | Standard format-1 MIDI headers and `MTrk` chunks |
+| 154–175 | `DataIndexedImageView` | 256 RGB palette entries followed by a 320×200 indexed raster |
+
+`DataLevelHeader` calls the two dimensions `axis0_count` and `axis1_count`
+because the original code stores the decoded map transposed in its internal
+buffer. Its first dimension varies fastest in the decoded record stream.
+Records 2–3, 5–75, and 130–133 have not yet been structurally decoded and
+deliberately remain `DATA_SEGMENT_UNCLASSIFIED`; no guessed layouts are
+assigned to them. Run `mingw32-make test-data-file` to check the parsers and
+record-family classification.
+
 ### Run the game
 
 Before running the game, copy the following asset files from the original game into the root folder or the `Data` folder:

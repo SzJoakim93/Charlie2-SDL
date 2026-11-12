@@ -1,5 +1,5 @@
 #OBJS specifies which files to compile as part of the project
-OBJS = src/main.c
+OBJS = src/main.c src/data_file.c
 
 #CC specifies which compiler we're using
 CC = gcc
@@ -18,7 +18,14 @@ endif
 
 #OBJ_NAME specifies the name of our exectuable
 OBJ_NAME = bin/Charlie2-SDL
+DATA_TEST_NAME = bin/data_file_test.exe
 
 #This is the target that compiles our executable
 all : $(OBJS) $(RESOURCE)
 	$(CC) $(OBJS) $(RESOURCE) $(COMPILER_FLAGS) $(LINKER_FLAGS) -o $(OBJ_NAME)
+
+test-data-file : tests/data_file_test.c src/data_file.c src/data_file.h
+	$(CC) -std=c99 -Wall -Wextra -Werror -Isrc tests/data_file_test.c src/data_file.c -o $(DATA_TEST_NAME)
+	$(DATA_TEST_NAME)
+
+.PHONY: all test-data-file
