@@ -5,8 +5,10 @@
 #include <errno.h>
 #include <SDL/SDL.h>
 #include "data_file.h"
+#include "tile_art.h"
 
 #define PE_PALETTE_VA 0x004fd9b4U
+#define TILE_POINTER_TABLE_VA 0x005188fcU
 #define PROFILE_TABLE_VA 0x005022e8U
 #define ARCHIVE_INDEX_VA 0x005175fcU
 #define PROFILE_STRIDE 0x38U
@@ -17,8 +19,8 @@
 #define FRAME_HEIGHT 168
 #define SCALE 2
 #define BACKGROUND_INDEX 8
-#define LEVEL_CELL_WIDTH 20
-#define LEVEL_CELL_HEIGHT 14
+#define LEVEL_CELL_WIDTH TILE_ART_WIDTH
+#define LEVEL_CELL_HEIGHT TILE_ART_HEIGHT
 
 #ifdef _WIN32
 #define DEFAULT_DATA_PATH "bin\\Data\\data.dat"
@@ -46,6 +48,10 @@ static int lock_surface(SDL_Surface *surface);
 static void unlock_surface(SDL_Surface *surface);
 static int render_scaled(SDL_Surface *canvas, SDL_Surface *screen);
 static int verify_scaled_frame(SDL_Surface *canvas, SDL_Surface *screen);
+static void set_executable_palette(const uint8_t palette_bytes[256 * 3],
+	SDL_Color colors[256]);
+static int load_level_tile_art(PeImage *image, TileArt tiles[TILE_ART_MAX_ID + 1],
+	SDL_Color colors[256]);
 
 static uint16_t read_u16(const uint8_t *bytes)
 {
@@ -255,41 +261,62 @@ static int load_archive_index(PeImage *image,
 	return 1;
 }
 
-static void set_level_palette(SDL_Color colors[256])
+static void set_executable_palette(const uint8_t palette_bytes[256 * 3],
+	SDL_Color colors[256])
 {
 	unsigned int index;
 
-	colors[0].r = 8;
-	colors[0].g = 10;
-	colors[0].b = 16;
-	colors[0].unused = 255;
-	for (index = 1; index < 240; index++) {
-		colors[index].r = (Uint8)(32 + (index * 97) % 192);
-		colors[index].g = (Uint8)(32 + (index * 57 + 63) % 192);
-		colors[index].b = (Uint8)(32 + (index * 137 + 113) % 192);
+	for (index = 0; index < 256; index++) {
+		colors[index].r = (Uint8)(palette_bytes[index * 3] << 2);
+		colors[index].g = (Uint8)(palette_bytes[index * 3 + 1] << 2);
+		colors[index].b = (Uint8)(palette_bytes[index * 3 + 2] << 2);
 		colors[index].unused = 255;
-	}
-	colors[240].r = 190;
-	colors[240].g = 190;
-	colors[240].b = 190;
-	colors[240].unused = 255;
-	for (index = 1; index < 16; index++) {
-		colors[240 + index].r = (Uint8)(80 + (index * 53) % 176);
-		colors[240 + index].g = (Uint8)(80 + (index * 97 + 31) % 176);
-		colors[240 + index].b = (Uint8)(80 + (index * 29 + 79) % 176);
-		colors[240 + index].unused = 255;
 	}
 }
 
-static Uint8 level_cell_palette_index(uint16_t cell)
+static int load_level_tile_art(PeImage *image,
+	TileArt tiles[TILE_ART_MAX_ID + 1], SDL_Color colors[256])
 {
-	uint16_t tile_id = cell & 0x0fff;
-	uint8_t flags = (uint8_t)(cell >> 12);
+	uint8_t palette_bytes[256 * 3];
+	uint8_t pointer_bytes[4];
+	uint8_t encoded[2 + TILE_ART_MAX_ROWS * TILE_ART_WIDTH];
+	unsigned int tile_id;
 
-	if (cell == 0) {
+	if (!read_pe_va(image, PE_PALETTE_VA, palette_bytes,
+			sizeof(palette_bytes))) {
+		fprintf(stderr, "Could not read the palette from the executable.\n");
 		return 0;
 	}
-	return (Uint8)(1 + ((tile_id * 37U + flags * 11U) % 239U));
+	set_executable_palette(palette_bytes, colors);
+	memset(tiles, 0, sizeof(TileArt) * (TILE_ART_MAX_ID + 1));
+
+	for (tile_id = 1; tile_id <= TILE_ART_MAX_ID; tile_id++) {
+		uint32_t tile_address;
+		size_t encoded_size;
+
+		if (!read_pe_va(image, TILE_POINTER_TABLE_VA + (tile_id - 1) * 4,
+				pointer_bytes, sizeof(pointer_bytes))) {
+			fprintf(stderr, "Could not read the tile pointer table.\n");
+			return 0;
+		}
+		tile_address = read_u32(pointer_bytes);
+		if (tile_address == 0 ||
+			!read_pe_va(image, tile_address, encoded, 2)) {
+			fprintf(stderr, "Could not read tile %u from the executable.\n",
+				tile_id);
+			return 0;
+		}
+		encoded_size = 2 + (size_t)(encoded[1] & 0x1fU) *
+			TILE_ART_WIDTH;
+		if (encoded_size > sizeof(encoded) ||
+			!read_pe_va(image, tile_address, encoded, encoded_size) ||
+			!tile_art_decode(encoded, encoded_size, &tiles[tile_id])) {
+			fprintf(stderr, "Invalid tile-art record for tile %u.\n",
+				tile_id);
+			return 0;
+		}
+	}
+	return 1;
 }
 
 static int clamp_level_camera(const DataLevelHeader *header,
@@ -328,7 +355,8 @@ static int clamp_level_camera(const DataLevelHeader *header,
 }
 
 static int draw_level_map(const DataLevelData *level, int camera_x,
-	int camera_y, SDL_Surface *canvas)
+	int camera_y, const TileArt tiles[TILE_ART_MAX_ID + 1],
+	SDL_Surface *canvas)
 {
 	DataLevelMapView map;
 	int first_x;
@@ -337,6 +365,7 @@ static int draw_level_map(const DataLevelData *level, int camera_x,
 	int last_y;
 	int x;
 	int y;
+	Uint8 *pixels;
 
 	if (!data_level_map_view(&level->header, level->map_bytes,
 			level->map_size, &map)) {
@@ -347,6 +376,10 @@ static int draw_level_map(const DataLevelData *level, int camera_x,
 		fprintf(stderr, "SDL_FillRect failed: %s\n", SDL_GetError());
 		return 0;
 	}
+	if (!lock_surface(canvas)) {
+		return 0;
+	}
+	pixels = (Uint8 *)canvas->pixels;
 	first_x = camera_x / LEVEL_CELL_WIDTH;
 	first_y = camera_y / LEVEL_CELL_HEIGHT;
 	last_x = (camera_x + canvas->w + LEVEL_CELL_WIDTH - 1) /
@@ -362,99 +395,145 @@ static int draw_level_map(const DataLevelData *level, int camera_x,
 	for (y = first_y; y < last_y; y++) {
 		for (x = first_x; x < last_x; x++) {
 			uint16_t cell;
-			SDL_Rect destination;
-			Uint8 color;
+			unsigned int tile_id;
+			const TileArt *tile;
+			int output_row;
+			int destination_y;
+			int destination_top;
 			uint8_t flags;
 
 			if (!data_level_map_get_cell(&map, (uint16_t)x, (uint16_t)y,
 					&cell)) {
 				fprintf(stderr, "Could not read cell (%d,%d).\n", x, y);
+				unlock_surface(canvas);
 				return 0;
 			}
-			destination.x = (Sint16)(x * LEVEL_CELL_WIDTH - camera_x);
-			destination.y = (Sint16)(y * LEVEL_CELL_HEIGHT - camera_y);
-			destination.w = LEVEL_CELL_WIDTH;
-			destination.h = LEVEL_CELL_HEIGHT;
-			color = level_cell_palette_index(cell);
-			if (SDL_FillRect(canvas, &destination, color) < 0) {
-				fprintf(stderr, "SDL_FillRect failed: %s\n", SDL_GetError());
-				return 0;
+			tile_id = cell & 0x0fffU;
+			if (tile_id == 0 || tile_id > TILE_ART_MAX_ID) {
+				continue;
 			}
+			tile = &tiles[tile_id];
 			flags = (uint8_t)(cell >> 12);
-			if (flags != 0) {
-				SDL_Rect flag_marker;
-				flag_marker.x = destination.x + 2;
-				flag_marker.y = destination.y + 2;
-				flag_marker.w = 5;
-				flag_marker.h = 4;
-				if (SDL_FillRect(canvas, &flag_marker,
-						(Uint32)(240 + flags)) < 0) {
-					fprintf(stderr, "SDL_FillRect failed: %s\n",
-						SDL_GetError());
-					return 0;
+			destination_top = (flags & 0x4) != 0 ?
+				LEVEL_CELL_HEIGHT - tile->y_offset - tile->row_count :
+				tile->y_offset;
+			for (output_row = 0; output_row < tile->row_count;
+					output_row++) {
+				int source_x;
+				int destination_x;
+				int source_row = (flags & 0x4) != 0 ?
+					tile->row_count - 1 - output_row : output_row;
+
+				destination_y = y * LEVEL_CELL_HEIGHT +
+					destination_top + output_row - camera_y;
+				if (destination_y < 0 || destination_y >= canvas->h) {
+					continue;
+				}
+				for (source_x = 0; source_x < LEVEL_CELL_WIDTH;
+						source_x++) {
+					int pixel_x = (flags & 0x8) != 0 ?
+						LEVEL_CELL_WIDTH - 1 - source_x : source_x;
+					Uint8 color = tiles[tile_id].pixels[
+						source_row * LEVEL_CELL_WIDTH + pixel_x];
+
+					destination_x = x * LEVEL_CELL_WIDTH + source_x -
+						camera_x;
+					if (destination_x >= 0 &&
+						destination_x < canvas->w &&
+						(color != 0 || (flags & 0x1) != 0)) {
+						pixels[destination_y * canvas->pitch +
+							destination_x] = color;
+					}
 				}
 			}
 		}
 	}
+	unlock_surface(canvas);
 	return 1;
 }
 
-static int find_nonzero_level_cell(const DataLevelData *level,
-	uint16_t *axis0, uint16_t *axis1)
-{
-	DataLevelMapView map;
-	uint16_t y;
-
-	if (!data_level_map_view(&level->header, level->map_bytes,
-			level->map_size, &map)) {
-		return 0;
-	}
-	for (y = 0; y < map.axis1_count; y++) {
-		uint16_t x;
-		for (x = 0; x < map.axis0_count; x++) {
-			uint16_t value;
-			if (!data_level_map_get_cell(&map, x, y, &value)) {
-				return 0;
-			}
-			if (value != 0) {
-				*axis0 = x;
-				*axis1 = y;
-				return 1;
-			}
-		}
-	}
-	return 0;
-}
-
-static int verify_level_draw(const DataLevelData *level, int camera_x,
-	int camera_y, SDL_Surface *canvas)
+static int verify_level_draw(const DataLevelData *level,
+	const TileArt tiles[TILE_ART_MAX_ID + 1], SDL_Surface *canvas)
 {
 	DataLevelMapView map;
 	uint16_t x;
 	uint16_t y;
-	uint16_t value;
-	int pixel_x;
-	int pixel_y;
-	Uint8 actual;
+	int camera_x;
+	int camera_y;
 
-	if (!find_nonzero_level_cell(level, &x, &y) ||
-		!data_level_map_view(&level->header, level->map_bytes,
+	if (!data_level_map_view(&level->header, level->map_bytes,
 			level->map_size, &map) ||
-		!data_level_map_get_cell(&map, x, y, &value)) {
+		map.axis0_count == 0 || map.axis1_count == 0) {
 		return 0;
 	}
-	camera_x = (int)x * LEVEL_CELL_WIDTH;
-	camera_y = (int)y * LEVEL_CELL_HEIGHT;
-	if (!clamp_level_camera(&level->header, &camera_x, &camera_y) ||
-		!draw_level_map(level, camera_x, camera_y, canvas) ||
-		!lock_surface(canvas)) {
-		return 0;
+	for (y = 0; y < map.axis1_count; y++) {
+		for (x = 0; x < map.axis0_count; x++) {
+			uint16_t cell;
+			unsigned int tile_id;
+			const TileArt *tile;
+			uint8_t flags;
+			int output_row;
+			int destination_top;
+
+			if (!data_level_map_get_cell(&map, x, y, &cell)) {
+				return 0;
+			}
+			tile_id = cell & 0x0fffU;
+			if (tile_id == 0 || tile_id > TILE_ART_MAX_ID) {
+				continue;
+			}
+			tile = &tiles[tile_id];
+			if (tile->row_count == 0) {
+				continue;
+			}
+			flags = (uint8_t)(cell >> 12);
+			camera_x = (int)x * LEVEL_CELL_WIDTH;
+			camera_y = (int)y * LEVEL_CELL_HEIGHT;
+			if (!clamp_level_camera(&level->header, &camera_x,
+					&camera_y) ||
+				!draw_level_map(level, camera_x, camera_y, tiles,
+					canvas) ||
+				!lock_surface(canvas)) {
+				return 0;
+			}
+			destination_top = (flags & 0x4) != 0 ?
+				LEVEL_CELL_HEIGHT - tile->y_offset - tile->row_count :
+				tile->y_offset;
+			for (output_row = 0; output_row < tile->row_count;
+					output_row++) {
+				int source_x;
+				int output_y = (int)y * LEVEL_CELL_HEIGHT +
+					destination_top + output_row - camera_y;
+				int tile_y = (flags & 0x4) != 0 ?
+					tile->row_count - 1 - output_row : output_row;
+
+				if (output_y < 0 || output_y >= canvas->h) {
+					continue;
+				}
+				for (source_x = 0; source_x < LEVEL_CELL_WIDTH;
+						source_x++) {
+					int output_x = (int)x * LEVEL_CELL_WIDTH +
+						source_x - camera_x;
+					int tile_x = (flags & 0x8) != 0 ?
+						LEVEL_CELL_WIDTH - 1 - source_x : source_x;
+					Uint8 expected = tile->pixels[
+						tile_y * LEVEL_CELL_WIDTH + tile_x];
+					Uint8 actual;
+
+					if (output_x < 0 || output_x >= canvas->w ||
+						(expected == 0 && (flags & 0x1) == 0)) {
+						continue;
+					}
+					actual = *((Uint8 *)canvas->pixels +
+						output_y * canvas->pitch + output_x);
+					unlock_surface(canvas);
+					return actual == expected;
+				}
+			}
+			unlock_surface(canvas);
+		}
 	}
-	pixel_x = (int)x * LEVEL_CELL_WIDTH - camera_x + LEVEL_CELL_WIDTH / 2;
-	pixel_y = (int)y * LEVEL_CELL_HEIGHT - camera_y + LEVEL_CELL_HEIGHT / 2;
-	actual = *((Uint8 *)canvas->pixels + pixel_y * canvas->pitch + pixel_x);
-	unlock_surface(canvas);
-	return actual == level_cell_palette_index(value);
+	return 0;
 }
 
 static void set_level_caption(int level_index, const DataLevelData *level,
@@ -472,9 +551,9 @@ static void set_level_caption(int level_index, const DataLevelData *level,
 }
 
 static int run_level_viewer(DataArchive *archive, int initial_level,
-	int self_test)
+	int self_test, const TileArt tiles[TILE_ART_MAX_ID + 1],
+	SDL_Color colors[256])
 {
-	SDL_Color colors[256];
 	SDL_Surface *screen = NULL;
 	SDL_Surface *canvas = NULL;
 	DataLevelData level;
@@ -502,7 +581,6 @@ static int run_level_viewer(DataArchive *archive, int initial_level,
 		fprintf(stderr, "SDL_CreateRGBSurface failed: %s\n", SDL_GetError());
 		goto cleanup;
 	}
-	set_level_palette(colors);
 	if (!SDL_SetColors(canvas, colors, 0, 256)) {
 		fprintf(stderr, "SDL_SetColors failed: %s\n", SDL_GetError());
 		goto cleanup;
@@ -526,11 +604,10 @@ static int run_level_viewer(DataArchive *archive, int initial_level,
 			if (!clamp_level_camera(&test_data.header, &test_camera_x,
 					&test_camera_y) ||
 				!draw_level_map(&test_data, test_camera_x, test_camera_y,
-					canvas) ||
+					tiles, canvas) ||
 				!render_scaled(canvas, screen) ||
 				!verify_scaled_frame(canvas, screen) ||
-				!verify_level_draw(&test_data, test_camera_x,
-					test_camera_y, canvas)) {
+				!verify_level_draw(&test_data, tiles, canvas)) {
 				fprintf(stderr, "Level %u render verification failed.\n",
 					test_level + 1);
 				data_level_free(&test_data);
@@ -549,7 +626,7 @@ static int run_level_viewer(DataArchive *archive, int initial_level,
 		goto cleanup;
 	}
 	set_level_caption(level_index, &level, camera_x, camera_y);
-	if (!draw_level_map(&level, camera_x, camera_y, canvas) ||
+	if (!draw_level_map(&level, camera_x, camera_y, tiles, canvas) ||
 		!render_scaled(canvas, screen)) {
 		goto cleanup;
 	}
@@ -616,7 +693,7 @@ static int run_level_viewer(DataArchive *archive, int initial_level,
 			camera_y += speed;
 		}
 		if (!clamp_level_camera(&level.header, &camera_x, &camera_y) ||
-			!draw_level_map(&level, camera_x, camera_y, canvas) ||
+			!draw_level_map(&level, camera_x, camera_y, tiles, canvas) ||
 			!render_scaled(canvas, screen)) {
 			result = 1;
 			break;
@@ -872,6 +949,7 @@ int main(int argc, char *argv[])
 	DataRecordIndexEntry archive_entries[DATA_RECORD_COUNT];
 	DataArchive archive;
 	SpriteRecord sprites[MAX_SPRITES];
+	TileArt level_tiles[TILE_ART_MAX_ID + 1];
 	SDL_Color colors[256];
 	PeImage image;
 	SDL_Surface *screen = NULL;
@@ -965,7 +1043,8 @@ int main(int argc, char *argv[])
 	}
 	if (level_mode) {
 		int level_result;
-		if (!load_archive_index(&image, archive_entries)) {
+		if (!load_archive_index(&image, archive_entries) ||
+			!load_level_tile_art(&image, level_tiles, colors)) {
 			close_pe_image(&image);
 			return 1;
 		}
@@ -979,7 +1058,8 @@ int main(int argc, char *argv[])
 				data_path);
 			return 1;
 		}
-		level_result = run_level_viewer(&archive, level, self_test);
+		level_result = run_level_viewer(&archive, level, self_test,
+			level_tiles, colors);
 		data_archive_close(&archive);
 		return level_result;
 	}
@@ -993,12 +1073,7 @@ int main(int argc, char *argv[])
 		return 1;
 	}
 
-	for (index = 0; index < 256; index++) {
-		colors[index].r = (Uint8)(palette_bytes[index * 3] << 2);
-		colors[index].g = (Uint8)(palette_bytes[index * 3 + 1] << 2);
-		colors[index].b = (Uint8)(palette_bytes[index * 3 + 2] << 2);
-		colors[index].unused = 255;
-	}
+	set_executable_palette(palette_bytes, colors);
 
 	if (SDL_Init(SDL_INIT_VIDEO) < 0) {
 		fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());

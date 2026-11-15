@@ -41,7 +41,7 @@ For a headless surface/blit check, add `--self-test` before the executable path.
 ### Recovered level viewer
 
 The free-camera viewer loads one of the 18 decoded level maps using the archive
-index embedded in the same unpacked executable:
+index, tile artwork, and palette embedded in the same unpacked executable:
 
 ```text
 bin\Charlie2-SDL.exe --level 0 "F:\Program Files (x86)\Charlie II\charlie2-unpacked.exe"
@@ -49,9 +49,12 @@ bin\Charlie2-SDL.exe --level 0 "F:\Program Files (x86)\Charlie II\charlie2-unpac
 
 By default, the archive is read from `bin\Data\data.dat` relative to the
 current working directory. Use `--data <path>` to specify another archive.
-The map is currently shown as a diagnostic cell-ID/flag color view; the
-mapping from map cells to the original tile artwork is not yet recovered, and
-there is no gameplay simulation.
+Map cell IDs use their low 12 bits; IDs 1–217 map to 20-pixel-wide indexed
+graphics with per-record row spans and vertical offsets, while zero and IDs
+above 217 are drawn as empty cells. The tile pointer table and six-bit RGB
+palette are read from the matching unpacked executable. Transparent pixels
+and the horizontal/vertical flip flags are applied. There is no gameplay
+simulation yet.
 
 Use **Arrow keys** or **WASD** to pan, hold **Shift** to move faster, **Page
 Up/Page Down** to change levels, **Home** to reset the camera, and **Escape**
@@ -70,7 +73,7 @@ executable, not in `data.dat`. The C definitions and safe views for confirmed
 record types are in [`src/data_file.h`](./src/data_file.h); their parser
 functions are in [`src/data_file.c`](./src/data_file.c). The views for decoded
 maps and images expect the custom stream decoder's output, not stored bytes.
-The archive reader and decoder are not yet connected to the SDL preview.
+The archive reader and decoder are not yet connected to the sprite preview.
 
 Confirmed record families:
 
@@ -90,8 +93,8 @@ buffer. Its first dimension varies fastest in the decoded record stream.
 The SDL level viewer reads the archive and decodes the map and auxiliary
 records. Records 2–3, 5–75, and 130–133 have not yet been structurally decoded
 and deliberately remain `DATA_SEGMENT_UNCLASSIFIED`; no guessed layouts are
-assigned to them. Run `mingw32-make test-data-file` to check the parsers and
-record-family classification.
+assigned to them. Run `mingw32-make test` to check the archive parsers and
+tile-record decoder.
 
 ### Run the game
 
