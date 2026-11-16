@@ -293,14 +293,16 @@ int data_decode_bytes(const uint8_t *input, size_t input_size,
 			value = 0x20;
 			break;
 		case 6:
-			if (phase != 0 &&
-				!read_source_byte(input, input_size, &input_cursor,
-					&pattern[0])) {
-				return 0;
+			if (phase != 0) {
+				if (!read_source_byte(input, input_size, &input_cursor,
+						&value)) {
+					return 0;
+				}
+			} else {
+				value = pattern[0];
 			}
 			phase = (uint8_t)((phase + 1) & 1);
 			remaining += phase;
-			value = pattern[0];
 			break;
 		default:
 			value = pattern[0];
@@ -375,6 +377,23 @@ int data_level_load(DataArchive *archive, unsigned int level_index,
 		!data_decode_bytes(stored_auxiliary, stored_auxiliary_size,
 			loaded.auxiliary_bytes, loaded.auxiliary_size, NULL)) {
 		goto cleanup;
+	}
+	if (loaded.auxiliary_size % 8 != 0) {
+		goto cleanup;
+	}
+	{
+		size_t descriptor_count = loaded.auxiliary_size / 8;
+		size_t cell_index;
+
+		for (cell_index = 0; cell_index < cell_count; cell_index++) {
+			uint16_t descriptor_index = (uint16_t)(
+				read_little_endian_u16(loaded.map_bytes + cell_index * 2) &
+				0x7fffU);
+
+			if (descriptor_index >= descriptor_count) {
+				goto cleanup;
+			}
+		}
 	}
 	success = 1;
 

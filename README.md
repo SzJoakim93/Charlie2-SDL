@@ -49,12 +49,15 @@ bin\Charlie2-SDL.exe --level 0 "F:\Program Files (x86)\Charlie II\charlie2-unpac
 
 By default, the archive is read from `bin\Data\data.dat` relative to the
 current working directory. Use `--data <path>` to specify another archive.
-Map cell IDs use their low 12 bits; IDs 1–217 map to 20-pixel-wide indexed
-graphics with per-record row spans and vertical offsets, while zero and IDs
-above 217 are drawn as empty cells. The tile pointer table and six-bit RGB
-palette are read from the matching unpacked executable. Transparent pixels
-and the horizontal/vertical flip flags are applied. There is no gameplay
-simulation yet.
+Map records are decoded as row-major 16-bit cells. Each cell's low 15 bits
+index an 8-byte descriptor in that level's auxiliary record. Bit 15 is
+excluded from the lookup and affects the game's animation state. The loader
+checks that every cell index fits the descriptor table. The original game
+transposes the map when it copies it to its runtime buffer, but the viewer
+keeps the serialized order and accesses cells as `y * width + x`. The current
+viewer still needs to resolve those descriptors into the one or two graphic
+layers; direct cell-to-tile rendering is not a faithful level display yet.
+There is no gameplay simulation yet.
 
 Use **Arrow keys** or **WASD** to pan, hold **Shift** to move faster, **Page
 Up/Page Down** to change levels, **Home** to reset the camera, and **Escape**
@@ -87,13 +90,14 @@ Confirmed record families:
 | 135–153 | `DataMidiFileView`, `DataMidiTrackView` | Standard format-1 MIDI headers and `MTrk` chunks |
 | 154–175 | `DataIndexedImageView` | 256 RGB palette entries followed by a 320×200 indexed raster |
 
-`DataLevelHeader` calls the two dimensions `axis0_count` and `axis1_count`
-because the original code stores the decoded map transposed in its internal
-buffer. Its first dimension varies fastest in the decoded record stream.
-The SDL level viewer reads the archive and decodes the map and auxiliary
-records. Records 2–3, 5–75, and 130–133 have not yet been structurally decoded
-and deliberately remain `DATA_SEGMENT_UNCLASSIFIED`; no guessed layouts are
-assigned to them. Run `mingw32-make test` to check the archive parsers and
+`DataLevelHeader` calls the two dimensions `axis0_count` and `axis1_count`.
+The first dimension varies fastest in the decoded record stream. The original
+game stores the map transposed in its runtime buffer, but the decoded C view
+retains serialized order and maps `(x, y)` to `y * axis0_count + x`. The SDL
+level loader checks that every decoded cell indexes an 8-byte auxiliary
+descriptor. Records 2–3, 5–75, and 130–133 have not yet been structurally
+decoded and deliberately remain `DATA_SEGMENT_UNCLASSIFIED`; no guessed layouts
+are assigned to them. Run `mingw32-make test` to check the archive parsers and
 tile-record decoder.
 
 ### Run the game

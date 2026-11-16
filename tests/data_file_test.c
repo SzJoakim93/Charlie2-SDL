@@ -79,14 +79,16 @@ static void test_decoder(void)
 		0x62, 'B', 'C',
 		0x82, 'D', 'E', 'F', 'G',
 		0xa1,
-		0xc2, 'H', 'I'
+		0xc1, 'H', 'I',
+		0xc2, 'J', 'K', 'L'
 	};
 	const uint8_t expected[] = {
 		'A', 0,
 		0x55, 0x55,
 		'B', 'C', 'B', 'C',
 		'D', 'E', 'F', 'G', 'D', 'E', 'F', 'G',
-		' ', 'H', 'I'
+		' ', 'H', 'I',
+		'J', 'K', 'J', 'L'
 	};
 	uint8_t output[sizeof(expected)];
 	uint8_t extended_input[] = {0x20, 0x2c, 0x01};

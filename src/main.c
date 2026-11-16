@@ -315,8 +315,49 @@ static int load_level_tile_art(PeImage *image,
 				tile_id);
 			return 0;
 		}
+
+		tiles[tile_id].has_raw = (uint8_t)read_pe_va(image, tile_address,
+			tiles[tile_id].raw, TILE_ART_RAW_SIZE);
 	}
 	return 1;
+}
+
+static void draw_tile_layer(Uint8 *pixels, int pitch, int w, int h,
+	const TileArt tiles[TILE_ART_MAX_ID + 1], unsigned int word,
+	uint8_t color_offset, int px, int py)
+{
+	unsigned int id = word & 0x0fffU;
+	int flip_h = (word & 0x8000U) != 0;
+	int flip_v = (word & 0x4000U) != 0;
+	int opaque = (word & 0x1000U) != 0;
+	const TileArt *t;
+	const uint8_t *src;
+	int rows, top, row, col;
+
+	if (id == 0 || id > TILE_ART_MAX_ID) {
+		return;
+	}
+	t = &tiles[id];
+	if (opaque) {
+		if (!t->has_raw) return;
+		src = t->raw; rows = TILE_ART_HEIGHT; top = 0;
+	} else {
+		src = t->pixels; rows = t->row_count;
+		top = flip_v ? (int)TILE_ART_HEIGHT - t->y_offset - rows
+			: t->y_offset;
+	}
+	for (row = 0; row < rows; row++) {
+		int sr = flip_v ? rows - 1 - row : row;
+		int dy = py + top + row;
+		if (dy < 0 || dy >= h) continue;
+		for (col = 0; col < (int)TILE_ART_WIDTH; col++) {
+			uint8_t c = src[sr * TILE_ART_WIDTH +
+				(flip_h ? (int)TILE_ART_WIDTH - 1 - col : col)];
+			int dx = px + col;
+			if (dx < 0 || dx >= w || (c == 0 && !opaque)) continue;
+			pixels[dy * pitch + dx] = (uint8_t)(c + color_offset);
+		}
+	}
 }
 
 static int clamp_level_camera(const DataLevelHeader *header,
@@ -395,56 +436,34 @@ static int draw_level_map(const DataLevelData *level, int camera_x,
 	for (y = first_y; y < last_y; y++) {
 		for (x = first_x; x < last_x; x++) {
 			uint16_t cell;
-			unsigned int tile_id;
-			const TileArt *tile;
-			int output_row;
-			int destination_y;
-			int destination_top;
-			uint8_t flags;
-
+			size_t offset;
+			const uint8_t *d;
+			uint16_t a;
+			uint16_t b;
+			int pass = 1;
 			if (!data_level_map_get_cell(&map, (uint16_t)x, (uint16_t)y,
 					&cell)) {
 				fprintf(stderr, "Could not read cell (%d,%d).\n", x, y);
 				unlock_surface(canvas);
 				return 0;
 			}
-			tile_id = cell & 0x0fffU;
-			if (tile_id == 0 || tile_id > TILE_ART_MAX_ID) {
-				continue;
-			}
-			tile = &tiles[tile_id];
-			flags = (uint8_t)(cell >> 12);
-			destination_top = (flags & 0x4) != 0 ?
-				LEVEL_CELL_HEIGHT - tile->y_offset - tile->row_count :
-				tile->y_offset;
-			for (output_row = 0; output_row < tile->row_count;
-					output_row++) {
-				int source_x;
-				int destination_x;
-				int source_row = (flags & 0x4) != 0 ?
-					tile->row_count - 1 - output_row : output_row;
-
-				destination_y = y * LEVEL_CELL_HEIGHT +
-					destination_top + output_row - camera_y;
-				if (destination_y < 0 || destination_y >= canvas->h) {
-					continue;
-				}
-				for (source_x = 0; source_x < LEVEL_CELL_WIDTH;
-						source_x++) {
-					int pixel_x = (flags & 0x8) != 0 ?
-						LEVEL_CELL_WIDTH - 1 - source_x : source_x;
-					Uint8 color = tiles[tile_id].pixels[
-						source_row * LEVEL_CELL_WIDTH + pixel_x];
-
-					destination_x = x * LEVEL_CELL_WIDTH + source_x -
-						camera_x;
-					if (destination_x >= 0 &&
-						destination_x < canvas->w &&
-						(color != 0 || (flags & 0x1) != 0)) {
-						pixels[destination_y * canvas->pitch +
-							destination_x] = color;
-					}
-				}
+			offset = (size_t)(cell & 0x7fffU) * 8;
+			if (offset + 8 > level->auxiliary_size) continue;
+			d = level->auxiliary_bytes + offset;
+			if (d[6] == 0xff) continue;               /* animation ref, see below */
+			a = d[0] | (d[1] << 8);
+			b = d[2] | (d[3] << 8);
+			int px = x * 20 - camera_x;
+			int py = y * 14 - camera_y;
+			if (!(a & 0x2000) && !(b & 0x1000))
+				draw_tile_layer(pixels, canvas->pitch, canvas->w, canvas->h,
+					tiles, a, d[4], px, py);
+			if (!((a & 0x2000) && (a & 0x1000)))
+				draw_tile_layer(pixels, canvas->pitch, canvas->w, canvas->h,
+					tiles, b, d[5], px, py);
+			if (a & 0x2000) {
+				draw_tile_layer(pixels, canvas->pitch, canvas->w, canvas->h,
+					tiles, a, d[4], px, py);
 			}
 		}
 	}
