@@ -6,6 +6,7 @@
 #include <SDL/SDL.h>
 #include "data_file.h"
 #include "tile_art.h"
+#include "anim.h"
 
 #define PE_PALETTE_VA 0x004fd9b4U
 #define TILE_POINTER_TABLE_VA 0x005188fcU
@@ -27,6 +28,8 @@
 #else
 #define DEFAULT_DATA_PATH "bin/Data/data.dat"
 #endif
+
+#define ANIM_TICK_MS 30          /* placeholder, tune against the real game */
 
 typedef struct {
 	Uint8 x;
@@ -52,6 +55,8 @@ static void set_executable_palette(const uint8_t palette_bytes[256 * 3],
 	SDL_Color colors[256]);
 static int load_level_tile_art(PeImage *image, TileArt tiles[TILE_ART_MAX_ID + 1],
 	SDL_Color colors[256]);
+
+static AnimTable g_anim;
 
 static uint16_t read_u16(const uint8_t *bytes)
 {
@@ -322,6 +327,33 @@ static int load_level_tile_art(PeImage *image,
 	return 1;
 }
 
+static unsigned cell_object_type(const DataLevelData *level,
+	const DataLevelMapView *map, int x, int y)
+{
+	uint16_t cell = 0;
+	size_t off;
+	const uint8_t *d;
+
+	if (x < 0 || y < 0 || x >= map->axis0_count || y >= map->axis1_count ||
+		!data_level_map_get_cell(map, (uint16_t)x, (uint16_t)y, &cell) ||
+		(cell & 0x8000U)) {
+		return 0;
+	}
+	off = (size_t)cell * 8;
+	if (off + 8 > level->auxiliary_size) return 0;
+	d = level->auxiliary_bytes + off;
+	return d[6] == 0xff ? 0 : d[7];
+}
+
+static void anim_reset_for_level(const DataLevelData *level)
+{
+	DataLevelMapView m;
+	if (data_level_map_view(&level->header, level->map_bytes,
+			level->map_size, &m)) {
+		build_anim_table(level, &m, &g_anim);
+	}
+}
+
 static void draw_tile_layer(Uint8 *pixels, int pitch, int w, int h,
 	const TileArt tiles[TILE_ART_MAX_ID + 1], unsigned int word,
 	uint8_t color_offset, int px, int py)
@@ -400,12 +432,8 @@ static int draw_level_map(const DataLevelData *level, int camera_x,
 	SDL_Surface *canvas)
 {
 	DataLevelMapView map;
-	int first_x;
-	int first_y;
-	int last_x;
-	int last_y;
-	int x;
-	int y;
+
+	int first_x, first_y, last_x, last_y, x, y;
 	Uint8 *pixels;
 
 	if (!data_level_map_view(&level->header, level->map_bytes,
@@ -413,6 +441,7 @@ static int draw_level_map(const DataLevelData *level, int camera_x,
 		fprintf(stderr, "Level map buffer does not match its header.\n");
 		return 0;
 	}
+
 	if (SDL_FillRect(canvas, NULL, 0) < 0) {
 		fprintf(stderr, "SDL_FillRect failed: %s\n", SDL_GetError());
 		return 0;
@@ -423,47 +452,35 @@ static int draw_level_map(const DataLevelData *level, int camera_x,
 	pixels = (Uint8 *)canvas->pixels;
 	first_x = camera_x / LEVEL_CELL_WIDTH;
 	first_y = camera_y / LEVEL_CELL_HEIGHT;
-	last_x = (camera_x + canvas->w + LEVEL_CELL_WIDTH - 1) /
-		LEVEL_CELL_WIDTH;
-	last_y = (camera_y + canvas->h + LEVEL_CELL_HEIGHT - 1) /
-		LEVEL_CELL_HEIGHT;
-	if (last_x > map.axis0_count) {
-		last_x = map.axis0_count;
-	}
-	if (last_y > map.axis1_count) {
-		last_y = map.axis1_count;
-	}
+	last_x = (camera_x + canvas->w + LEVEL_CELL_WIDTH - 1) / LEVEL_CELL_WIDTH;
+	last_y = (camera_y + canvas->h + LEVEL_CELL_HEIGHT - 1) / LEVEL_CELL_HEIGHT;
+	if (last_x > map.axis0_count) last_x = map.axis0_count;
+	if (last_y > map.axis1_count) last_y = map.axis1_count;
 	for (y = first_y; y < last_y; y++) {
 		for (x = first_x; x < last_x; x++) {
-			uint16_t cell;
-			size_t offset;
-			const uint8_t *d;
-			uint16_t a;
-			uint16_t b;
-			int pass = 1;
-			if (!data_level_map_get_cell(&map, (uint16_t)x, (uint16_t)y,
-					&cell)) {
-				fprintf(stderr, "Could not read cell (%d,%d).\n", x, y);
-				unlock_surface(canvas);
-				return 0;
-			}
-			offset = (size_t)(cell & 0x7fffU) * 8;
-			if (offset + 8 > level->auxiliary_size) continue;
-			d = level->auxiliary_bytes + offset;
-			if (d[6] == 0xff) continue;               /* animation ref, see below */
+			uint8_t d[8];                      /* private copy, not a pointer into aux */
+			unsigned a, b;
+			int px = x * LEVEL_CELL_WIDTH - camera_x;
+			int py = y * LEVEL_CELL_HEIGHT - camera_y;
+
+			if (x < g_anim.columns) continue;    /* animation storage columns */
+			fetch_descriptor(level, &map, &g_anim, x, y, d);
 			a = d[0] | (d[1] << 8);
 			b = d[2] | (d[3] << 8);
-			int px = x * 20 - camera_x;
-			int py = y * 14 - camera_y;
 			if (!(a & 0x2000) && !(b & 0x1000))
 				draw_tile_layer(pixels, canvas->pitch, canvas->w, canvas->h,
 					tiles, a, d[4], px, py);
 			if (!((a & 0x2000) && (a & 0x1000)))
 				draw_tile_layer(pixels, canvas->pitch, canvas->w, canvas->h,
 					tiles, b, d[5], px, py);
-			if (a & 0x2000) {
+			if (a & 0x2000)
 				draw_tile_layer(pixels, canvas->pitch, canvas->w, canvas->h,
 					tiles, a, d[4], px, py);
+			unsigned type = cell_object_type(level, &map, x, y);
+			unsigned above = cell_object_type(level, &map, x, y - 1);
+			unsigned variant = above <= 0x0f ? above : 0;
+			if (type >= 0x10 && type != 0xfd && type != 0xfe && type != 0xff) {
+				/* draw a marker box at (px, py) coloured by type, log (x, y, type, variant) */				
 			}
 		}
 	}
@@ -582,6 +599,7 @@ static int run_level_viewer(DataArchive *archive, int initial_level,
 	int result = 1;
 	int running = 1;
 	SDL_Event event;
+	Uint32 next_anim_tick = SDL_GetTicks();
 
 	memset(&level, 0, sizeof(level));
 	if (SDL_Init(SDL_INIT_VIDEO) < 0) {
@@ -618,6 +636,7 @@ static int run_level_viewer(DataArchive *archive, int initial_level,
 					test_level + 1);
 				goto cleanup;
 			}
+			anim_reset_for_level(&test_data);
 			test_camera_x = 0x7fffffff;
 			test_camera_y = 0x7fffffff;
 			if (!clamp_level_camera(&test_data.header, &test_camera_x,
@@ -644,6 +663,8 @@ static int run_level_viewer(DataArchive *archive, int initial_level,
 			level_index + 1);
 		goto cleanup;
 	}
+	anim_reset_for_level(&level);
+	next_anim_tick = SDL_GetTicks();
 	set_level_caption(level_index, &level, camera_x, camera_y);
 	if (!draw_level_map(&level, camera_x, camera_y, tiles, canvas) ||
 		!render_scaled(canvas, screen)) {
@@ -695,6 +716,7 @@ static int run_level_viewer(DataArchive *archive, int initial_level,
 			level_index = select_level;
 			camera_x = 0;
 			camera_y = 0;
+			anim_reset_for_level(&level);
 		}
 		SDL_PumpEvents();
 		keys = SDL_GetKeyState(NULL);
@@ -711,6 +733,18 @@ static int run_level_viewer(DataArchive *archive, int initial_level,
 		if (keys[SDLK_DOWN] || keys[SDLK_s]) {
 			camera_y += speed;
 		}
+
+		{
+			Uint32 now = SDL_GetTicks();
+			if ((Sint32)(now - next_anim_tick) > 1000) {
+				next_anim_tick = now;            /* don't catch up after a stall */
+			}
+			while ((Sint32)(now - next_anim_tick) >= 0) {
+				anim_tick(&level, &g_anim);
+				next_anim_tick += ANIM_TICK_MS;
+			}
+		}
+
 		if (!clamp_level_camera(&level.header, &camera_x, &camera_y) ||
 			!draw_level_map(&level, camera_x, camera_y, tiles, canvas) ||
 			!render_scaled(canvas, screen)) {

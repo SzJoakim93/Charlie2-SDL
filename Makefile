@@ -1,5 +1,5 @@
 #OBJS specifies which files to compile as part of the project
-OBJS = src/main.c src/data_file.c src/tile_art.c
+OBJS = src/main.c src/data_file.c src/tile_art.c src/anim.c
 
 #CC specifies which compiler we're using
 CC = gcc
