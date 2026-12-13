@@ -20,6 +20,7 @@ endif
 OBJ_NAME = bin/Charlie2-SDL
 DATA_TEST_NAME = bin/data_file_test.exe
 TILE_TEST_NAME = bin/tile_art_test.exe
+OBJECT_ART_TEST_NAME = bin/object_art_test.exe
 
 #This is the target that compiles our executable
 all : $(OBJS) $(RESOURCE)
@@ -33,6 +34,10 @@ test-tile-art : tests/tile_art_test.c src/tile_art.c src/tile_art.h
 	$(CC) -std=c99 -Wall -Wextra -Werror -Isrc tests/tile_art_test.c src/tile_art.c -o $(TILE_TEST_NAME)
 	$(TILE_TEST_NAME)
 
-test : test-data-file test-tile-art
+test-object-art : tests/object_art_test.c src/object_art.h
+	$(CC) -std=c99 -Wall -Wextra -Werror -Isrc tests/object_art_test.c -o $(OBJECT_ART_TEST_NAME)
+	$(OBJECT_ART_TEST_NAME)
 
-.PHONY: all test test-data-file test-tile-art
+test : test-data-file test-tile-art test-object-art
+
+.PHONY : all test test-data-file test-tile-art test-object-art

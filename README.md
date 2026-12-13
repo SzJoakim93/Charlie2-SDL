@@ -54,10 +54,14 @@ index an 8-byte descriptor in that level's auxiliary record. Bit 15 is
 excluded from the lookup and affects the game's animation state. The loader
 checks that every cell index fits the descriptor table. The original game
 transposes the map when it copies it to its runtime buffer, but the viewer
-keeps the serialized order and accesses cells as `y * width + x`. The current
-viewer still needs to resolve those descriptors into the one or two graphic
-layers; direct cell-to-tile rendering is not a faithful level display yet.
-There is no gameplay simulation yet.
+keeps the serialized order and accesses cells as `y * width + x`. It draws the
+recovered graphic layers and overlays object art for collectibles and letters
+(`0x10`–`0x13`, `0x19`–`0x1f`) plus types `0x40`, `0x42`, `0x44`, `0x4e`,
+`0x80`–`0x8c`, `0x8f`, `0xb0`–`0xcf`, and `0xfb`. Static-bank sprites animate; one-shot
+objects currently stay on their first frame, and object placement is
+cell-centered rather than simulating the game's offsets or behavior. There is
+no gameplay simulation yet. When the level viewer exits, it prints the
+occurrence count for each mapped object type to stdout.
 
 Use **Arrow keys** or **WASD** to pan, hold **Shift** to move faster, **Page
 Up/Page Down** to change levels, **Home** to reset the camera, and **Escape**
