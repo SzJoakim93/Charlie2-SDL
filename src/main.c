@@ -9,6 +9,7 @@
 #include "anim.h"
 #include "object_art.h"
 #include "sprite_registry.h"
+#include "player.h"
 
 #define PE_PALETTE_VA 0x004fd9b4U
 #define TILE_POINTER_TABLE_VA 0x005188fcU
@@ -37,6 +38,10 @@
 #define OBJECT_SPRITE_MAX_FRAMES 32
 #define OBJECT_SPRITE_MAX_PIXELS \
 	(OBJECT_SPRITE_MAX_WIDTH * OBJECT_SPRITE_MAX_HEIGHT)
+
+/* Tiles whose first layer has 0x2000 set are redrawn over the player. */
+#define DRAW_BACKGROUND 0
+#define DRAW_FOREGROUND 1
 
 typedef struct {
 	Uint8 x;
@@ -80,6 +85,8 @@ static int load_level_tile_art(PeImage *image, TileArt tiles[TILE_ART_MAX_ID + 1
 static AnimTable g_anim;
 static ObjectSprite g_object_sprites[OBJECT_ART_TEMPLATE_COUNT];
 static size_t g_object_sprite_count;
+static PlayerAssets g_player_assets;
+static Player g_player;
 
 static uint16_t read_u16(const uint8_t *bytes)
 {
@@ -219,6 +226,12 @@ static int read_pe_va(PeImage *image, uint32_t address,
 		}
 	}
 	return 0;
+}
+
+static int read_pe_va_callback(void *context, uint32_t address,
+	void *buffer, size_t size)
+{
+	return read_pe_va((PeImage *)context, address, buffer, size);
 }
 
 static int load_profile_sprites(PeImage *image, int profile,
@@ -693,7 +706,7 @@ static int clamp_level_camera(const DataLevelHeader *header,
 
 static int draw_level_map(const DataLevelData *level, int camera_x,
 	int camera_y, const TileArt tiles[TILE_ART_MAX_ID + 1],
-	SDL_Surface *canvas)
+	SDL_Surface *canvas, int pass)
 {
 	DataLevelMapView map;
 
@@ -706,7 +719,7 @@ static int draw_level_map(const DataLevelData *level, int camera_x,
 		return 0;
 	}
 
-	if (SDL_FillRect(canvas, NULL, 0) < 0) {
+	if (pass == DRAW_BACKGROUND && SDL_FillRect(canvas, NULL, 0) < 0) {
 		fprintf(stderr, "SDL_FillRect failed: %s\n", SDL_GetError());
 		return 0;
 	}
@@ -731,15 +744,18 @@ static int draw_level_map(const DataLevelData *level, int camera_x,
 			fetch_descriptor(level, &map, &g_anim, x, y, d);
 			a = d[0] | (d[1] << 8);
 			b = d[2] | (d[3] << 8);
+			if (pass == DRAW_FOREGROUND) {
+				if (a & 0x2000)
+					draw_tile_layer(pixels, canvas->pitch, canvas->w,
+						canvas->h, tiles, a, d[4], px, py);
+				continue;
+			}
 			if (!(a & 0x2000) && !(b & 0x1000))
 				draw_tile_layer(pixels, canvas->pitch, canvas->w, canvas->h,
 					tiles, a, d[4], px, py);
 			if (!((a & 0x2000) && (a & 0x1000)))
 				draw_tile_layer(pixels, canvas->pitch, canvas->w, canvas->h,
 					tiles, b, d[5], px, py);
-			if (a & 0x2000)
-				draw_tile_layer(pixels, canvas->pitch, canvas->w, canvas->h,
-					tiles, a, d[4], px, py);
 			unsigned type = cell_object_type(level, &map, x, y);
 			unsigned above = cell_object_type(level, &map, x, y - 1);
 			unsigned variant = above <= 0x0f ? above : 0;
@@ -753,6 +769,27 @@ static int draw_level_map(const DataLevelData *level, int camera_x,
 	}
 	unlock_surface(canvas);
 	return 1;
+}
+
+/* Background, objects, the player (if any), then foreground tiles. */
+static int draw_scene(const DataLevelData *level, int camera_x,
+	int camera_y, const TileArt tiles[TILE_ART_MAX_ID + 1],
+	SDL_Surface *canvas, const Player *player)
+{
+	if (!draw_level_map(level, camera_x, camera_y, tiles, canvas,
+			DRAW_BACKGROUND)) {
+		return 0;
+	}
+	if (player != NULL) {
+		if (!lock_surface(canvas)) {
+			return 0;
+		}
+		player_draw(player, &g_player_assets, (uint8_t *)canvas->pixels,
+			canvas->pitch, canvas->w, canvas->h, camera_x, camera_y);
+		unlock_surface(canvas);
+	}
+	return draw_level_map(level, camera_x, camera_y, tiles, canvas,
+		DRAW_FOREGROUND);
 }
 
 static int verify_level_draw(const DataLevelData *level,
@@ -794,8 +831,7 @@ static int verify_level_draw(const DataLevelData *level,
 			camera_y = (int)y * LEVEL_CELL_HEIGHT;
 			if (!clamp_level_camera(&level->header, &camera_x,
 					&camera_y) ||
-				!draw_level_map(level, camera_x, camera_y, tiles,
-					canvas) ||
+				!draw_scene(level, camera_x, camera_y, tiles, canvas, NULL) ||
 				!lock_surface(canvas)) {
 				return 0;
 			}
@@ -839,18 +875,48 @@ static int verify_level_draw(const DataLevelData *level,
 	return 0;
 }
 
-static void set_level_caption(int level_index, const DataLevelData *level,
-	int camera_x, int camera_y)
+static const char *player_state_name(const Player *player)
 {
-	char title[160];
+	if (player->mode == PLAYER_MODE_DIVE) return "dive";
+	if (player->mode == PLAYER_MODE_EMERGE) return "emerge";
+	switch (player->state) {
+	case PLAYER_STATE_STAND: return "stand";
+	case PLAYER_STATE_WALK: return "walk";
+	case PLAYER_STATE_JUMP: return "jump";
+	case PLAYER_STATE_FALL: return "fall";
+	case PLAYER_STATE_WATER: return "water";
+	default: return "?";
+	}
+}
+
+static void set_level_caption(int level_index, const DataLevelData *level,
+	const Player *player, int free_camera)
+{
+	char title[200];
 
 	sprintf(title,
-		"Charlie II level %d/%u (%ux%u) camera %d,%d | Arrows/WASD pan, "
-		"PgUp/PgDn level, Home reset, Esc quit",
+		"Charlie II level %d/%u | duck %d,%d %s%s | Arrows move, Space "
+		"jump, Ctrl slow, Down dive, Tab free camera, PgUp/PgDn level, "
+		"Home restart, Esc quit",
 		level_index + 1, (unsigned int)DATA_LEVEL_BUNDLE_COUNT,
-		(unsigned int)level->header.axis0_count,
-		(unsigned int)level->header.axis1_count, camera_x, camera_y);
+		player->x >> 2, player->y >> 2, player_state_name(player),
+		free_camera ? " [free camera]" : "");
+	(void)level;
 	SDL_WM_SetCaption(title, NULL);
+}
+
+static int start_level_player(const DataLevelData *level, PlayerWorld *world)
+{
+	if (!player_world_init(world, level, &g_anim)) {
+		fprintf(stderr, "Level map buffer does not match its header.\n");
+		return 0;
+	}
+	player_init(&g_player, &g_player_assets);
+	if (!player_spawn(&g_player, &g_player_assets, world)) {
+		fprintf(stderr, "Level has no player start marker.\n");
+	}
+	player_animate(&g_player, &g_player_assets);
+	return 1;
 }
 
 static int run_level_viewer(DataArchive *archive, int initial_level,
@@ -865,8 +931,11 @@ static int run_level_viewer(DataArchive *archive, int initial_level,
 	int camera_y = 0;
 	int result = 1;
 	int running = 1;
+	int free_camera = 0;
 	SDL_Event event;
+	PlayerWorld world;
 	Uint32 next_anim_tick = SDL_GetTicks();
+	Uint32 next_player_tick;
 
 	memset(&level, 0, sizeof(level));
 	if (SDL_Init(SDL_INIT_VIDEO) < 0) {
@@ -908,8 +977,8 @@ static int run_level_viewer(DataArchive *archive, int initial_level,
 			test_camera_y = 0x7fffffff;
 			if (!clamp_level_camera(&test_data.header, &test_camera_x,
 					&test_camera_y) ||
-				!draw_level_map(&test_data, test_camera_x, test_camera_y,
-					tiles, canvas) ||
+				!draw_scene(&test_data, test_camera_x, test_camera_y,
+					tiles, canvas, NULL) ||
 				!render_scaled(canvas, screen) ||
 				!verify_scaled_frame(canvas, screen) ||
 				!verify_level_draw(&test_data, tiles, canvas)) {
@@ -931,19 +1000,25 @@ static int run_level_viewer(DataArchive *archive, int initial_level,
 		goto cleanup;
 	}
 	anim_reset_for_level(&level);
+	if (!start_level_player(&level, &world)) {
+		goto cleanup;
+	}
+	camera_x = g_player.cam_x;
+	camera_y = g_player.cam_y;
 	next_anim_tick = SDL_GetTicks();
-	set_level_caption(level_index, &level, camera_x, camera_y);
-	if (!draw_level_map(&level, camera_x, camera_y, tiles, canvas) ||
+	next_player_tick = next_anim_tick;
+	set_level_caption(level_index, &level, &g_player, free_camera);
+	if (!draw_scene(&level, camera_x, camera_y, tiles, canvas, &g_player) ||
 		!render_scaled(canvas, screen)) {
 		goto cleanup;
 	}
 	result = 0;
 	SDL_Flip(screen);
-	SDL_EnableKeyRepeat(SDL_DEFAULT_REPEAT_DELAY, SDL_DEFAULT_REPEAT_INTERVAL);
 	while (running) {
 		int select_level = -1;
 		int speed;
 		const Uint8 *keys;
+		PlayerInput input;
 
 		while (SDL_PollEvent(&event)) {
 			if (event.type == SDL_QUIT ||
@@ -952,8 +1027,12 @@ static int run_level_viewer(DataArchive *archive, int initial_level,
 				running = 0;
 			} else if (event.type == SDL_KEYDOWN &&
 				event.key.keysym.sym == SDLK_HOME) {
-				camera_x = 0;
-				camera_y = 0;
+				player_init(&g_player, &g_player_assets);
+				player_spawn(&g_player, &g_player_assets, &world);
+				player_animate(&g_player, &g_player_assets);
+			} else if (event.type == SDL_KEYDOWN &&
+				event.key.keysym.sym == SDLK_TAB) {
+				free_camera = !free_camera;
 			} else if (event.type == SDL_KEYDOWN &&
 				event.key.keysym.sym == SDLK_PAGEUP) {
 				select_level = (level_index + 1) %
@@ -981,24 +1060,39 @@ static int run_level_viewer(DataArchive *archive, int initial_level,
 			data_level_free(&level);
 			level = next_level;
 			level_index = select_level;
-			camera_x = 0;
-			camera_y = 0;
 			anim_reset_for_level(&level);
+			if (!start_level_player(&level, &world)) {
+				result = 1;
+				break;
+			}
+			camera_x = g_player.cam_x;
+			camera_y = g_player.cam_y;
 		}
 		SDL_PumpEvents();
 		keys = SDL_GetKeyState(NULL);
-		speed = (keys[SDLK_LSHIFT] || keys[SDLK_RSHIFT]) ? 12 : 4;
-		if (keys[SDLK_LEFT] || keys[SDLK_a]) {
-			camera_x -= speed;
-		}
-		if (keys[SDLK_RIGHT] || keys[SDLK_d]) {
-			camera_x += speed;
-		}
-		if (keys[SDLK_UP] || keys[SDLK_w]) {
-			camera_y -= speed;
-		}
-		if (keys[SDLK_DOWN] || keys[SDLK_s]) {
-			camera_y += speed;
+		memset(&input, 0, sizeof(input));
+		if (free_camera) {
+			speed = (keys[SDLK_LSHIFT] || keys[SDLK_RSHIFT]) ? 12 : 4;
+			if (keys[SDLK_LEFT] || keys[SDLK_a]) {
+				camera_x -= speed;
+			}
+			if (keys[SDLK_RIGHT] || keys[SDLK_d]) {
+				camera_x += speed;
+			}
+			if (keys[SDLK_UP] || keys[SDLK_w]) {
+				camera_y -= speed;
+			}
+			if (keys[SDLK_DOWN] || keys[SDLK_s]) {
+				camera_y += speed;
+			}
+		} else {
+			input.left = keys[SDLK_LEFT] != 0;
+			input.right = keys[SDLK_RIGHT] != 0;
+			input.up = keys[SDLK_UP] != 0;
+			input.down = keys[SDLK_DOWN] != 0;
+			input.jump = keys[SDLK_SPACE] != 0;
+			/* ReverseAcc=TRUE: running is the default, Ctrl slows down. */
+			input.acc = !(keys[SDLK_LCTRL] || keys[SDLK_RCTRL]);
 		}
 
 		{
@@ -1011,17 +1105,34 @@ static int run_level_viewer(DataArchive *archive, int initial_level,
 				object_sprites_tick();
 				next_anim_tick += ANIM_TICK_MS;
 			}
+			if ((Sint32)(now - next_player_tick) > 1000) {
+				next_player_tick = now;
+			}
+			while ((Sint32)(now - next_player_tick) >= 0) {
+				player_update(&g_player, &g_player_assets, &world, &input);
+				player_camera(&g_player, &g_player_assets, &world, 0);
+				player_animate(&g_player, &g_player_assets);
+				next_player_tick += PLAYER_TICK_MS;
+			}
 		}
 
-		if (!clamp_level_camera(&level.header, &camera_x, &camera_y) ||
-			!draw_level_map(&level, camera_x, camera_y, tiles, canvas) ||
+		if (!free_camera) {
+			camera_x = g_player.cam_x;
+			camera_y = g_player.cam_y;
+		} else if (!clamp_level_camera(&level.header, &camera_x,
+				&camera_y)) {
+			result = 1;
+			break;
+		}
+		if (!draw_scene(&level, camera_x, camera_y, tiles, canvas,
+				&g_player) ||
 			!render_scaled(canvas, screen)) {
 			result = 1;
 			break;
 		}
-		set_level_caption(level_index, &level, camera_x, camera_y);
+		set_level_caption(level_index, &level, &g_player, free_camera);
 		SDL_Flip(screen);
-		SDL_Delay(16);
+		SDL_Delay(5);
 	}
 
 cleanup:
@@ -1368,6 +1479,12 @@ int main(int argc, char *argv[])
 		if (!load_archive_index(&image, archive_entries) ||
 			!load_level_tile_art(&image, level_tiles, colors) ||
 			!load_object_sprites(&image)) {
+			close_pe_image(&image);
+			return 1;
+		}
+		if (!player_assets_load(&g_player_assets, read_pe_va_callback,
+				&image)) {
+			fprintf(stderr, "Could not read the player sprites.\n");
 			close_pe_image(&image);
 			return 1;
 		}

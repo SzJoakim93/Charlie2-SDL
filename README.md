@@ -40,8 +40,9 @@ For a headless surface/blit check, add `--self-test` before the executable path.
 
 ### Recovered level viewer
 
-The free-camera viewer loads one of the 18 decoded level maps using the archive
-index, tile artwork, and palette embedded in the same unpacked executable:
+The level viewer loads one of the 36 decoded level maps using the archive
+index, tile artwork, and palette embedded in the same unpacked executable, and
+places Charlie on the level's start marker:
 
 ```text
 bin\Charlie2-SDL.exe --level 0 "F:\Program Files (x86)\Charlie II\charlie2-unpacked.exe"
@@ -59,18 +60,63 @@ recovered graphic layers and overlays object art for collectibles and letters
 (`0x10`–`0x13`, `0x19`–`0x1f`) plus types `0x40`, `0x42`, `0x44`, `0x4e`,
 `0x80`–`0x8c`, `0x8f`, `0xb0`–`0xcf`, and `0xfb`. Static-bank sprites animate; one-shot
 objects currently stay on their first frame, and object placement is
-cell-centered rather than simulating the game's offsets or behavior. There is
-no gameplay simulation yet. When the level viewer exits, it prints the
+cell-centered rather than simulating the game's offsets or behavior. Objects
+are not simulated yet, so Charlie walks through enemies, items, and moving
+platforms. When the level viewer exits, it prints the
 occurrence count for each mapped object type to stdout.
 
-Use **Arrow keys** or **WASD** to pan, hold **Shift** to move faster, **Page
-Up/Page Down** to change levels, **Home** to reset the camera, and **Escape**
-or close the window to exit. To load, decode, and render all 18 maps without
+Use **Left/Right** to walk, **Space** to jump, hold **Ctrl** to walk slowly
+(the original's `ReverseAcc=TRUE` default), and press **Down** on a dive spot
+in the water to dive. **Tab** switches to a free camera that pans with the
+**Arrow keys** or **WASD** (hold **Shift** to move faster). **Page Up/Page
+Down** change levels, **Home** restarts the level, and **Escape** or closing
+the window exits. To load, decode, and render all levels without
 entering the viewer, run:
 
 ```text
 bin\Charlie2-SDL.exe --level 0 --self-test "F:\Program Files (x86)\Charlie II\charlie2-unpacked.exe"
 ```
+
+### Recovered player logic
+
+[`src/player.c`](./src/player.c) ports the duck's routines from the unpacked
+executable. Positions and speeds are in quarter pixels, and one game tick is
+14 ms, the original main loop's `GetTickCount` interval.
+
+| Original | Port | Purpose |
+| -------- | ---- | ------- |
+| `FUN_004ecf10` | `player_find_start` | Column-major scan, after the animation columns, for the first cell whose descriptor byte 7 is `0xff` |
+| `FUN_004e88b4`, `FUN_004e8ac0` | `player_init`, `player_place` | Copy the 0x58-byte profile at `0x4e85fc` and stand the duck on the cell's bottom center |
+| `FUN_004e99d0` | `player_update` | Input, acceleration, friction, jumping, gravity, and tile collision |
+| `FUN_004e93fc` | `slope_detect` | Slope geometry from collision bytes of `0x80` and above |
+| `FUN_004d8158` (−1), `FUN_004d03cc` | `sequence_step`, `dive_warp` | Dive and re-emerge sequences, and the jump to the paired exit |
+| `FUN_004ec0b4` | `player_animate`, `player_draw` | Animation timers and frame drawing |
+| `FUN_004e8c10` | `player_camera` | Camera that follows the duck |
+
+The profile starts with 22 little-endian 16-bit values: camera margins, the
+input period (3 ticks), acceleration, friction, gravity (1), jump speed (23),
+maximum walking speed (8 + 4 when running), and maximum falling speed (24).
+Eleven pointers to animations follow. An animation is a list of 12-byte
+frames: duration, width, height, signed y offset, hitbox width, hitbox
+height, flip flag, padding, and a pixel pointer. A duration of 0 ends the
+list. The art faces left. A frame is drawn mirrored when the facing XOR the
+flip flag is 0.
+
+Descriptor byte 6 holds the collision flags: 1 is a floor, 2 and 8 block
+movement to the right and to the left, and 4 is a ceiling. Values of `0x80`
+and above are slopes. Byte 7 holds the special types the player uses:
+
+| Type | Effect |
+| ---- | ------ |
+| `0xf5`, `0xf7` below | Water surface: Charlie floats and swims (state 6) |
+| `0xf4`, `0xf6` | Dive spot. The cell above holds the channel number. Pressing Down dives to the opposite marker (or `0xf2`) on the same channel |
+| `0xfa` | Underwater zone (slower movement, swim-jumps) |
+| `0xf0` | Deadly. The port restarts the level because the death sequence is not implemented yet |
+| `0xec` | Small bounce |
+
+Not ported yet: object interaction (moving platforms, enemies, items, and
+springs), conveyors and tubes (`0x50`–`0x54`), wrap-around teleports, the
+slippery-level flag, sounds, particles, and invulnerability blinking.
 
 ### `data.dat` record structures
 
@@ -101,8 +147,8 @@ retains serialized order and maps `(x, y)` to `y * axis0_count + x`. The SDL
 level loader checks that every decoded cell indexes an 8-byte auxiliary
 descriptor. Records 2–3, 5–75, and 130–133 have not yet been structurally
 decoded and deliberately remain `DATA_SEGMENT_UNCLASSIFIED`; no guessed layouts
-are assigned to them. Run `mingw32-make test` to check the archive parsers and
-tile-record decoder.
+are assigned to them. Run `mingw32-make test` to check the archive parsers,
+tile-record decoder, and player physics.
 
 ### Run the game
 

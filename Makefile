@@ -1,5 +1,5 @@
 #OBJS specifies which files to compile as part of the project
-OBJS = src/main.c src/data_file.c src/tile_art.c src/anim.c
+OBJS = src/main.c src/data_file.c src/tile_art.c src/anim.c src/player.c
 
 #CC specifies which compiler we're using
 CC = gcc
@@ -21,6 +21,7 @@ OBJ_NAME = bin/Charlie2-SDL
 DATA_TEST_NAME = bin/data_file_test.exe
 TILE_TEST_NAME = bin/tile_art_test.exe
 OBJECT_ART_TEST_NAME = bin/object_art_test.exe
+PLAYER_TEST_NAME = bin/player_test.exe
 
 #This is the target that compiles our executable
 all : $(OBJS) $(RESOURCE)
@@ -38,6 +39,10 @@ test-object-art : tests/object_art_test.c src/object_art.h
 	$(CC) -std=c99 -Wall -Wextra -Werror -Isrc tests/object_art_test.c -o $(OBJECT_ART_TEST_NAME)
 	$(OBJECT_ART_TEST_NAME)
 
-test : test-data-file test-tile-art test-object-art
+test-player : tests/player_test.c src/player.c src/player.h src/anim.c src/anim.h src/data_file.c src/data_file.h
+	$(CC) -std=c99 -Wall -Wextra -Werror -Isrc tests/player_test.c src/player.c src/anim.c src/data_file.c -o $(PLAYER_TEST_NAME)
+	$(PLAYER_TEST_NAME)
 
-.PHONY : all test test-data-file test-tile-art test-object-art
+test : test-data-file test-tile-art test-object-art test-player
+
+.PHONY : all test test-data-file test-tile-art test-object-art test-player
