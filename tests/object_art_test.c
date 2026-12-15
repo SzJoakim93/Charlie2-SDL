@@ -15,6 +15,12 @@ static void check_template(unsigned int type, unsigned int variant,
 int main(void)
 {
 	check_template(0x10, 0, 0x004d0bfc);
+	check_template(0x20, 0, 0x004d0f20);
+	check_template(0x20, 2, 0x004d1124);
+	check_template(0x20, 7, 0x004d0f60);
+	assert(object_art_find(0x20, 1)->placed);
+	assert(object_art_find(0x42, 0)->spawn_dx == -0xa0);
+	assert(!object_art_find(0x8f, 0)->placed);
 	check_template(0x19, 0, 0x004d41a8);
 	check_template(0x40, 0, 0x004d1724);
 	check_template(0x40, 2, 0x004d1764);
@@ -30,13 +36,14 @@ int main(void)
 	check_template(0xc8, 0, 0x004d23ac);
 	check_template(0xfb, 1, 0x004d4f54);
 	check_template(0xfb, 7, 0x004d50d4);
+	assert(object_art_find(0x20, 4) == NULL);
 	assert(object_art_find(0x40, 5) == NULL);
 	assert(object_art_find(0x42, 2) == NULL);
 	assert(object_art_find(0x8a, 2) == NULL);
 	assert(object_art_find(0x8f, 1) == NULL);
 	assert(object_art_find(0xfb, 0) == NULL);
 	assert(object_art_type_occurrences[0x40] == 4);
-	assert(object_art_type_occurrences[0x42] == 2);
+	assert(object_art_type_occurrences[0x42] == 3);
 	assert(object_art_type_occurrences[0x84] == 2);
 	assert(object_art_type_occurrences[0xb7] == 1);
 	assert(object_art_type_occurrences[0xc8] == 1);

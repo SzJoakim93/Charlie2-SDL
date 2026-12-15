@@ -67,6 +67,19 @@ typedef struct {
 	uint8_t current_frame;
 	uint8_t frame_timer;
 	uint8_t is_one_shot;
+	uint8_t segment_count;     /* class 1 (bridge): box width / sprite width */
+	int8_t draw_dx;            /* template bytes 0x15 and 0x16 */
+	int8_t draw_dy;
+	uint8_t flip_h;            /* template byte 9, bits 7 and 6 */
+	uint8_t flip_v;
+	uint8_t box_width;         /* template bytes 1 and 2 */
+	uint8_t box_height;
+	uint8_t accel_x;           /* template bytes 3 and 4 */
+	uint8_t accel_y;
+	int8_t start_vx;           /* template bytes 6 and 7 */
+	int8_t start_vy;
+	uint8_t collides;          /* template byte 0x10: tile collision */
+	uint8_t spawn_flags;       /* template byte 0x36 */
 	uint8_t durations[OBJECT_SPRITE_MAX_FRAMES];
 	uint8_t frames[OBJECT_SPRITE_MAX_FRAMES][OBJECT_SPRITE_MAX_PIXELS];
 } ObjectSprite;
@@ -396,7 +409,7 @@ static int find_sprite_record(const SpriteRegistryEntry *entries,
 
 static int load_object_sprites(PeImage *image)
 {
-	uint8_t template_data[0x19];
+	uint8_t template_data[0x37];
 	size_t mapping_index;
 
 	memset(g_object_sprites, 0, sizeof(g_object_sprites));
@@ -437,6 +450,23 @@ static int load_object_sprites(PeImage *image)
 		sprite->width = template_data[0x17];
 		sprite->height = template_data[0x18];
 		sprite->template_va = mapping->template_va;
+		sprite->draw_dx = (int8_t)template_data[0x15];
+		sprite->draw_dy = (int8_t)template_data[0x16];
+		sprite->flip_h = (uint8_t)((template_data[9] & 0x80U) != 0);
+		sprite->flip_v = (uint8_t)((template_data[9] & 0x40U) != 0);
+		sprite->box_width = template_data[1];
+		sprite->box_height = template_data[2];
+		sprite->accel_x = template_data[3];
+		sprite->accel_y = template_data[4];
+		sprite->start_vx = (int8_t)template_data[6];
+		sprite->start_vy = (int8_t)template_data[7];
+		sprite->collides = template_data[0x10];
+		sprite->spawn_flags = template_data[0x36];
+		sprite->segment_count = 1;
+		if (template_data[0] == 1 && sprite->width != 0) {
+			sprite->segment_count = (uint8_t)(template_data[1] /
+				sprite->width);
+		}
 		if (sprite->width == 0 || sprite->height == 0 ||
 			sprite->width > OBJECT_SPRITE_MAX_WIDTH ||
 			sprite->height > OBJECT_SPRITE_MAX_HEIGHT) {
@@ -546,35 +576,179 @@ static void object_sprites_tick(void)
 	}
 }
 
-static void draw_object_sprite(Uint8 *pixels, int pitch, int width, int height,
-	const ObjectArtTemplate *mapping, int px, int py)
+static void blit_object_frame(Uint8 *pixels, int pitch, int width, int height,
+	const ObjectSprite *sprite, int left, int top, int flip_h, int flip_v)
 {
-	ObjectSprite *sprite = find_object_sprite(mapping->template_va);
 	int row;
 	int column;
-	int left;
-	int top;
 
-	if (sprite == NULL || sprite->frame_count == 0) {
-		return;
-	}
-	left = px + (LEVEL_CELL_WIDTH - sprite->width) / 2;
-	top = py + LEVEL_CELL_HEIGHT - sprite->height;
 	for (row = 0; row < sprite->height; row++) {
 		int output_y = top + row;
+		int source_row = flip_v ? sprite->height - 1 - row : row;
 		const uint8_t *source = sprite->frames[sprite->current_frame] +
-		(size_t)row * sprite->width;
+			(size_t)source_row * sprite->width;
 		if (output_y < 0 || output_y >= height) {
 			continue;
 		}
 		for (column = 0; column < sprite->width; column++) {
 			int output_x = left + column;
-			uint8_t color = source[column];
+			uint8_t color = source[flip_h ?
+				sprite->width - 1 - column : column];
 			if (output_x < 0 || output_x >= width || color == 0) {
 				continue;
 			}
 			pixels[output_y * pitch + output_x] = color;
 		}
+	}
+}
+
+#define OBJECT_MAX_SEGMENTS 24
+#define OBJECT_SETTLE_TICKS 64
+
+static int quarter_to_pixel(int quarter)
+{
+	return (quarter + 2) / 4;          /* truncates like the original */
+}
+
+static uint8_t level_cell_flags(const DataLevelData *level,
+	const DataLevelMapView *map, int x, int y)
+{
+	uint8_t d[8];
+
+	fetch_descriptor(level, map, &g_anim, x, y, d);
+	return d[6];
+}
+
+/* The acceleration and tile collision of FUN_004c9820, run until a placed
+   object comes to rest: wall springs pop out and are pulled back against
+   their wall, floor and ceiling springs drop onto their surface. Template
+   byte 0x36 bit 4 drops the start velocity of objects spawned off screen,
+   which is where the spawner normally creates them. Template bytes 0x13
+   and 0x14 are 0 for every placed entry, so a hit stops the object. */
+static void settle_object(const DataLevelData *level,
+	const DataLevelMapView *map, const ObjectSprite *sprite,
+	const ObjectArtTemplate *mapping, int *x, int *y)
+{
+	int vx = sprite->start_vx;
+	int vy = sprite->start_vy;
+	int ax = sprite->accel_x * mapping->dir_x;
+	int ay = sprite->accel_y * mapping->dir_y;
+	int tick;
+
+	if (sprite->spawn_flags & 0x01) {
+		if (mapping->dir_x != 0) vx *= mapping->dir_x;
+		if (mapping->dir_y != 0) vy *= mapping->dir_y;
+	}
+	if (sprite->spawn_flags & 0x10) {
+		vx = 0;
+		vy = 0;
+	}
+	if (!sprite->collides) {
+		return;
+	}
+	for (tick = 0; tick < OBJECT_SETTLE_TICKS; tick++) {
+		int px, py, nx, ny;
+		int l0, r0, t0, b0, l1, r1, t1, b1;
+		int col, row;
+		int hit_x = 0;
+		int hit_y = 0;
+
+		vx += ax;
+		vy += ay;
+		if (vx == 0 && vy == 0) {
+			continue;
+		}
+		px = quarter_to_pixel(*x);
+		py = quarter_to_pixel(*y);
+		nx = quarter_to_pixel(*x + vx);
+		ny = quarter_to_pixel(*y + vy);
+		l0 = px / LEVEL_CELL_WIDTH;
+		r0 = (px + sprite->box_width - 1) / LEVEL_CELL_WIDTH;
+		t0 = py / LEVEL_CELL_HEIGHT;
+		b0 = (py + sprite->box_height - 1) / LEVEL_CELL_HEIGHT;
+		l1 = nx / LEVEL_CELL_WIDTH;
+		r1 = (nx + sprite->box_width - 1) / LEVEL_CELL_WIDTH;
+		t1 = ny / LEVEL_CELL_HEIGHT;
+		b1 = (ny + sprite->box_height - 1) / LEVEL_CELL_HEIGHT;
+		if (l1 != l0 || r1 != r0) {
+			int mask = vx < 0 ? 8 : 2;
+			col = vx < 0 ? l1 : r1;
+			for (row = t0; row <= b0; row++) {
+				uint8_t flags = level_cell_flags(level, map, col, row);
+				if (flags < 0x10 && (flags & mask) == mask) hit_x = 1;
+			}
+		}
+		if (b0 < b1) {
+			for (col = l0; col <= r0; col++) {
+				uint8_t flags = level_cell_flags(level, map, col, b1);
+				if (flags < 0x10 && (flags & 1)) hit_y = 1;
+			}
+		}
+		if (t1 < t0) {
+			for (col = l0; col <= r0; col++) {
+				uint8_t flags = level_cell_flags(level, map, col, t1);
+				if (flags < 0x10 && (flags & 4)) hit_y = 1;
+			}
+		}
+		if (hit_x) vx = 0;
+		if (hit_y) vy = 0;
+		*x += vx;
+		*y += vy;
+	}
+}
+
+/* FUN_004cb738: class 1 objects (bridges) repeat their sprite across the
+   object box and sag towards the middle. The extra dip under a standing
+   duck (DAT_0061ee68) is not simulated. */
+static void draw_object_sprite(Uint8 *pixels, int pitch, int width, int height,
+	const ObjectArtTemplate *mapping, const DataLevelData *level,
+	const DataLevelMapView *map, int cell_x, int cell_y,
+	int camera_x, int camera_y)
+{
+	ObjectSprite *sprite = find_object_sprite(mapping->template_va);
+	int sag[OBJECT_MAX_SEGMENTS];
+	int count;
+	int half;
+	int index;
+	int left;
+	int top;
+	int x;
+	int y;
+
+	if (sprite == NULL || sprite->frame_count == 0) {
+		return;
+	}
+	if (!mapping->placed) {
+		left = cell_x * LEVEL_CELL_WIDTH - camera_x +
+			(LEVEL_CELL_WIDTH - sprite->width) / 2;
+		top = cell_y * LEVEL_CELL_HEIGHT - camera_y +
+			LEVEL_CELL_HEIGHT - sprite->height;
+		blit_object_frame(pixels, pitch, width, height, sprite, left, top,
+			0, 0);
+		return;
+	}
+
+	x = cell_x * LEVEL_CELL_WIDTH * 4 + mapping->spawn_dx;
+	y = cell_y * LEVEL_CELL_HEIGHT * 4 + mapping->spawn_dy;
+	settle_object(level, map, sprite, mapping, &x, &y);
+	count = sprite->segment_count;
+	if (count > OBJECT_MAX_SEGMENTS) {
+		count = OBJECT_MAX_SEGMENTS;
+	}
+	memset(sag, 0, sizeof(sag));
+	half = mapping->dir_y + 1 != 0 ? count / 2 : 0;
+	for (index = 0; index < half; index++) {
+		int depth = (half - 1) * (half - 1) / (mapping->dir_y + 1) -
+			index * index / (mapping->dir_y + 1);
+		sag[half + index] = depth;
+		sag[half - 1 - index] = depth;
+	}
+	left = quarter_to_pixel(x) + sprite->draw_dx - camera_x;
+	top = quarter_to_pixel(y) + sprite->draw_dy - camera_y;
+	for (index = 0; index < count; index++) {
+		blit_object_frame(pixels, pitch, width, height, sprite,
+			left + index * sprite->width, top + sag[index],
+			sprite->flip_h, sprite->flip_v);
 	}
 }
 
@@ -704,6 +878,47 @@ static int clamp_level_camera(const DataLevelHeader *header,
 	return 1;
 }
 
+/* Placed objects reach up to 60 px left and 80 px right of their cell and
+   less than two rows above or below it, so cells just outside the view are
+   scanned as well. */
+#define OBJECT_MARGIN_LEFT 4
+#define OBJECT_MARGIN_RIGHT 3
+#define OBJECT_MARGIN_ROWS 2
+
+/* Drawn after every background tile so neighbouring cells cannot cover
+   objects that extend past their own cell. */
+static void draw_level_objects(const DataLevelData *level,
+	const DataLevelMapView *map, int camera_x, int camera_y,
+	SDL_Surface *canvas, int first_x, int first_y, int last_x, int last_y)
+{
+	int x, y;
+
+	first_x -= OBJECT_MARGIN_LEFT;
+	first_y -= OBJECT_MARGIN_ROWS;
+	last_x += OBJECT_MARGIN_RIGHT;
+	last_y += OBJECT_MARGIN_ROWS;
+	if (first_x < g_anim.columns) first_x = g_anim.columns;
+	if (first_y < 0) first_y = 0;
+	if (last_x > map->axis0_count) last_x = map->axis0_count;
+	if (last_y > map->axis1_count) last_y = map->axis1_count;
+	for (y = first_y; y < last_y; y++) {
+		for (x = first_x; x < last_x; x++) {
+			unsigned type = cell_object_type(level, map, x, y);
+			unsigned above;
+			const ObjectArtTemplate *mapping;
+
+			if (type == 0) continue;
+			above = cell_object_type(level, map, x, y - 1);
+			mapping = object_art_find(type, above <= 0x0f ? above : 0);
+			if (mapping != NULL) {
+				draw_object_sprite((Uint8 *)canvas->pixels, canvas->pitch,
+					canvas->w, canvas->h, mapping, level, map, x, y,
+					camera_x, camera_y);
+			}
+		}
+	}
+}
+
 static int draw_level_map(const DataLevelData *level, int camera_x,
 	int camera_y, const TileArt tiles[TILE_ART_MAX_ID + 1],
 	SDL_Surface *canvas, int pass)
@@ -756,16 +971,11 @@ static int draw_level_map(const DataLevelData *level, int camera_x,
 			if (!((a & 0x2000) && (a & 0x1000)))
 				draw_tile_layer(pixels, canvas->pitch, canvas->w, canvas->h,
 					tiles, b, d[5], px, py);
-			unsigned type = cell_object_type(level, &map, x, y);
-			unsigned above = cell_object_type(level, &map, x, y - 1);
-			unsigned variant = above <= 0x0f ? above : 0;
-			const ObjectArtTemplate *mapping =
-				object_art_find(type, variant);
-			if (mapping != NULL) {
-				draw_object_sprite(pixels, canvas->pitch, canvas->w,
-					canvas->h, mapping, px, py);
-			}
 		}
+	}
+	if (pass == DRAW_BACKGROUND) {
+		draw_level_objects(level, &map, camera_x, camera_y, canvas,
+			first_x, first_y, last_x, last_y);
 	}
 	unlock_surface(canvas);
 	return 1;

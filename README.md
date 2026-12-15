@@ -57,13 +57,27 @@ checks that every cell index fits the descriptor table. The original game
 transposes the map when it copies it to its runtime buffer, but the viewer
 keeps the serialized order and accesses cells as `y * width + x`. It draws the
 recovered graphic layers and overlays object art for collectibles and letters
-(`0x10`–`0x13`, `0x19`–`0x1f`) plus types `0x40`, `0x42`, `0x44`, `0x4e`,
+(`0x10`–`0x13`, `0x19`–`0x1f`) plus types `0x20`, `0x40`, `0x42`, `0x44`, `0x4e`,
 `0x80`–`0x8c`, `0x8f`, `0xb0`–`0xcf`, and `0xfb`. Static-bank sprites animate; one-shot
-objects currently stay on their first frame, and object placement is
-cell-centered rather than simulating the game's offsets or behavior. Objects
-are not simulated yet, so Charlie walks through enemies, items, and moving
-platforms. When the level viewer exits, it prints the
-occurrence count for each mapped object type to stdout.
+objects currently stay on their first frame. Most objects are centered on
+their cell. Springs (`0x20`) and bridges (`0x42`) use the spawn offsets and
+direction arguments from `FUN_004d8158`, and they are drawn after both
+background tile layers, as `FUN_004cd3e0` does for object layer 2:
+
+* The type-`0x20` variant comes from the cell above: 0 and 3 are floor
+  springs, 1 and 2 are wall springs that face left and right, and 7 is a
+  ceiling spring. Variants 4–6 are ice blocks and are not drawn yet.
+* A spring spawns partly inside its wall, floor, or ceiling and is then moved
+  by the template's start velocity and acceleration with the tile collision of
+  `FUN_004c9820` until it rests. Only the red pad then shows in front of the
+  surface.
+* A bridge (variant 0: 10 planks, variant 1: 14 planks) repeats its plank
+  across the object box, as `FUN_004cb738` draws class-1 objects, and sags
+  towards the middle. It does not yet dip under Charlie.
+
+Objects are not simulated yet, so Charlie walks through enemies, items,
+springs, bridges, and moving platforms. When the level viewer exits, it
+prints the occurrence count for each mapped object type to stdout.
 
 Use **Left/Right** to walk, **Space** to jump, hold **Ctrl** to walk slowly
 (the original's `ReverseAcc=TRUE` default), and press **Down** on a dive spot
