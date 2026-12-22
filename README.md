@@ -75,9 +75,10 @@ background tile layers, as `FUN_004cd3e0` does for object layer 2:
   across the object box, as `FUN_004cb738` draws class-1 objects, and sags
   towards the middle. It does not yet dip under Charlie.
 
-Objects are not simulated yet, so Charlie walks through enemies, items,
-springs, bridges, and moving platforms. When the level viewer exits, it
-prints the occurrence count for each mapped object type to stdout.
+Springs, bridges, and moving platforms are not simulated yet, so Charlie
+passes through them. Enemies and pickups are interactive; see [Enemies and
+pickups](#enemies-and-pickups). When the level viewer exits, it prints the
+occurrence count for each mapped object type to stdout.
 
 Use **Left/Right** to walk, **Space** to jump, hold **Ctrl** to walk slowly
 (the original's `ReverseAcc=TRUE` default), and press **Down** on a dive spot
@@ -128,9 +129,48 @@ and above are slopes. Byte 7 holds the special types the player uses:
 | `0xf0` | Deadly. The port restarts the level because the death sequence is not implemented yet |
 | `0xec` | Small bounce |
 
-Not ported yet: object interaction (moving platforms, enemies, items, and
-springs), conveyors and tubes (`0x50`–`0x54`), wrap-around teleports, the
-slippery-level flag, sounds, particles, and invulnerability blinking.
+Not ported yet: moving platforms and springs, conveyors and tubes
+(`0x50`–`0x54`), wrap-around teleports, the slippery-level flag, sounds,
+and particles.
+
+### Enemies and pickups
+
+[`src/objects.c`](./src/objects.c) ports the duck-versus-object contact of
+`FUN_004c8488`. Every object template is 0x3e bytes long. Besides the box size
+(bytes 1 and 2), the start velocity (bytes 6 and 7), and the acceleration
+(bytes 3–5), a template holds two contact records and a score kind:
+
+| Bytes | Record | Used when |
+| ----- | ------ | --------- |
+| `0x23`, `0x24`, `0x25` | Side: message, argument, next template | Any other overlap |
+| `0x29`, `0x2a`, `0x2b` | Top: message, argument, next template | The duck falls faster than the object, its feet stay above the object's middle, and the record is not empty |
+| `0x3d` | Score kind | Scored when the object switches to its next template (`FUN_004c8214`) |
+
+The level viewer turns every enemy and pickup cell (score kind other than 0)
+into an object. The object's box sits where the cell draws its sprite. Each
+14 ms tick, before the duck moves, the duck's hitbox from its current frame
+(`FUN_004c8434`) is tested against every object:
+
+* **Enemies** (`0x80`–`0x8c`, kind 8) send message 6 on side contact: the duck
+  loses a hit unless it is still blinking. After a hit it blinks for the
+  profile's 105 ticks and skips drawing on odd ticks, as `FUN_004ec0b4`
+  does. A new game has two hits to spare (`FUN_004be210`), so the third hit
+  kills. Stomping sends message 5, which bounces the duck by half its falling
+  speed plus the profile's spring value and the record's signed argument.
+  The enemy then becomes an upside-down copy that jumps up (vy −10) and falls
+  out of the level. Enemies `0x85`, `0x89`, `0x8a`, and `0x8c` also send
+  message 6 from above, so stomping them hurts, as in the original. Kills
+  score 100, 150, 200, and so on while the duck stays in the air. From the
+  tenth kill in a row, each kill scores 550 and also restores a hit (+500
+  points), or adds 1000 points if no hit is missing.
+* **Pickups** have only a side record with no message, so any contact turns
+  them into a one-shot sparkle that is removed when its animation ends. Gems
+  (`0x10`–`0x13`, kinds 1 and 2) score 50 or 100. The letters C-H-A-R-L-I-E
+  (`0x19`–`0x1f`, kinds `0x11`–`0x17`) score 100 and are recorded.
+
+The title bar shows the hits left, the score, and the gems collected. Dying
+or pressing **Home** restarts the level and brings back every object. Enemies
+do not move yet, and invincibility power-ups are not implemented.
 
 ### `data.dat` record structures
 

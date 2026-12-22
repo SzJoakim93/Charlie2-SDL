@@ -194,6 +194,8 @@ void player_init(Player *player, const PlayerAssets *assets)
 	player->look_ahead = assets->profile.look_ahead;
 	memset(player->timer, 1, sizeof(player->timer));
 	player->anim_override = PLAYER_ANIM_NONE;
+	player->health = PLAYER_START_HEALTH;
+	player->max_health = PLAYER_START_HEALTH;
 }
 
 /* FUN_004e8ac0: put the duck on a cell; half_offset centres it on two. */
@@ -218,6 +220,7 @@ void player_place(Player *player, int cell_x, int cell_y, int half_offset)
 	player->profile.cam_vertical = 0;
 	player->underwater = 0;
 	player->died = 0;
+	player->invulnerable = 0;
 }
 
 int player_spawn(Player *player, const PlayerAssets *assets,
@@ -245,6 +248,41 @@ static void player_launch(Player *player, int speed, int push)
 	player->jump_latched = 1;
 	player->fast_jump = 1;
 	player->vy_carry = 0;
+}
+
+/* FUN_004c8434: the duck's collision box in quarter pixels, inclusive. */
+void player_hit_box(const Player *player, const PlayerAssets *assets,
+	int *left, int *top, int *right, int *bottom)
+{
+	const PlayerFrame *hit = state_frame(player, assets, player->state);
+
+	*left = player->x - hit->hit_width * 2;
+	*top = player->y - hit->hit_height * 4;
+	*right = *left + (hit->hit_width - 1) * 4;
+	*bottom = player->y - 4;
+}
+
+/* Message 5 of FUN_004e99d0: bounce off an enemy's head. */
+void player_bounce(Player *player, int extra)
+{
+	player_launch(player, ABS(player->vy / 2) + player->profile.spring +
+		extra, 0);
+}
+
+/* Message 6 of FUN_004e99d0 and event 4 of FUN_004d8158: lose a hit unless
+   the duck is still blinking from the previous one. */
+int player_hurt(Player *player)
+{
+	if (player->invulnerable != 0) {
+		return 0;
+	}
+	player->health--;
+	if (player->health < 0) {
+		player->died = 1;
+	}
+	player->invulnerable = (uint16_t)((player->profile.invulnerable_ticks &
+		~1) + (player->invulnerable & 1));
+	return 1;
 }
 
 /* FUN_004e93fc: look for a slope cell under the movement and record its
@@ -707,7 +745,8 @@ static void sequence_step(Player *player, const PlayerAssets *assets,
 	}
 }
 
-/* FUN_004e99d0 without object interaction (platforms, enemies, items). */
+/* FUN_004e99d0. Enemies and pickups are handled by objects_interact before
+   this runs; platforms and springs are not simulated yet. */
 void player_update(Player *player, const PlayerAssets *assets,
 	const PlayerWorld *world, const PlayerInput *input)
 {
@@ -956,6 +995,8 @@ void player_update(Player *player, const PlayerAssets *assets,
 		/* The death sequence and lives are not implemented yet. */
 		player->mode = PLAYER_MODE_NORMAL;
 		player->hidden = 0;
+		player->health = player->max_health;
+		player->restarted = 1;
 		player_place(player, player->start_x, player->start_y, 0);
 		player_camera(player, assets, world, 1);
 		return;
@@ -1036,6 +1077,13 @@ void player_animate(Player *player, const PlayerAssets *assets)
 	player->visible = 0;
 	if (player->hidden && !player->reveal) {
 		return;
+	}
+	/* FUN_004ec0b4 skips odd ticks of the blink timer entirely. */
+	if (player->invulnerable > 0) {
+		player->invulnerable--;
+		if (player->invulnerable & 1) {
+			return;
+		}
 	}
 	player->reveal = 0;
 	anim = player->state;

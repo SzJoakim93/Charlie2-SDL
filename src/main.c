@@ -10,6 +10,7 @@
 #include "object_art.h"
 #include "sprite_registry.h"
 #include "player.h"
+#include "objects.h"
 
 #define PE_PALETTE_VA 0x004fd9b4U
 #define TILE_POINTER_TABLE_VA 0x005188fcU
@@ -96,8 +97,10 @@ static int load_level_tile_art(PeImage *image, TileArt tiles[TILE_ART_MAX_ID + 1
 	SDL_Color colors[256]);
 
 static AnimTable g_anim;
-static ObjectSprite g_object_sprites[OBJECT_ART_TEMPLATE_COUNT];
+static ObjectSprite g_object_sprites[OBJECT_TEMPLATE_MAX];
 static size_t g_object_sprite_count;
+static ObjectTemplateSet g_object_templates;
+static LevelObjects g_objects;
 static PlayerAssets g_player_assets;
 static Player g_player;
 
@@ -407,139 +410,132 @@ static int find_sprite_record(const SpriteRegistryEntry *entries,
 	return 0;
 }
 
-static int load_object_sprites(PeImage *image)
+/* Reads one object template's sprite into g_object_sprites. Templates
+   without a sprite are skipped. */
+static int load_object_sprite(PeImage *image, uint32_t template_va)
 {
 	uint8_t template_data[0x37];
-	size_t mapping_index;
+	ObjectSprite *sprite = NULL;
+	uint32_t image_va;
+	uint32_t record_va;
+	uint16_t sprite_id;
+	uint8_t first_entry[5];
+	size_t index;
 
-	memset(g_object_sprites, 0, sizeof(g_object_sprites));
-	g_object_sprite_count = 0;
-	for (mapping_index = 0; mapping_index < OBJECT_ART_TEMPLATE_COUNT;
-			mapping_index++) {
-		const ObjectArtTemplate *mapping =
-			&OBJECT_ART_TEMPLATES[mapping_index];
-		ObjectSprite *sprite = NULL;
-		uint32_t image_va;
-		uint32_t record_va;
-		uint16_t sprite_id;
-		uint8_t first_entry[5];
-		size_t index;
-
-		for (index = 0; index < g_object_sprite_count; index++) {
-			if (g_object_sprites[index].template_va ==
-					mapping->template_va) {
-				break;
-			}
+	for (index = 0; index < g_object_sprite_count; index++) {
+		if (g_object_sprites[index].template_va == template_va) {
+			break;
 		}
-		if (index < g_object_sprite_count) {
-			continue;
-		}
-		if (g_object_sprite_count >= OBJECT_ART_TEMPLATE_COUNT) {
-			fprintf(stderr, "Too many object sprite templates.\n");
-			return 0;
-		}
-		sprite = &g_object_sprites[g_object_sprite_count];
-		if (!read_pe_va(image, mapping->template_va, template_data,
-				sizeof(template_data))) {
-			fprintf(stderr, "Could not read object template %08x.\n",
-				(unsigned int)mapping->template_va);
-			return 0;
-		}
-		sprite_id = (uint16_t)(read_u16(template_data + 8) & 0x0fffU);
-		image_va = read_u32(template_data + 10);
-		sprite->width = template_data[0x17];
-		sprite->height = template_data[0x18];
-		sprite->template_va = mapping->template_va;
-		sprite->draw_dx = (int8_t)template_data[0x15];
-		sprite->draw_dy = (int8_t)template_data[0x16];
-		sprite->flip_h = (uint8_t)((template_data[9] & 0x80U) != 0);
-		sprite->flip_v = (uint8_t)((template_data[9] & 0x40U) != 0);
-		sprite->box_width = template_data[1];
-		sprite->box_height = template_data[2];
-		sprite->accel_x = template_data[3];
-		sprite->accel_y = template_data[4];
-		sprite->start_vx = (int8_t)template_data[6];
-		sprite->start_vy = (int8_t)template_data[7];
-		sprite->collides = template_data[0x10];
-		sprite->spawn_flags = template_data[0x36];
-		sprite->segment_count = 1;
-		if (template_data[0] == 1 && sprite->width != 0) {
-			sprite->segment_count = (uint8_t)(template_data[1] /
-				sprite->width);
-		}
-		if (sprite->width == 0 || sprite->height == 0 ||
-			sprite->width > OBJECT_SPRITE_MAX_WIDTH ||
-			sprite->height > OBJECT_SPRITE_MAX_HEIGHT) {
-			fprintf(stderr, "Invalid dimensions in object template %08x.\n",
-				(unsigned int)mapping->template_va);
-			return 0;
-		}
-		if (sprite_id == 0) {
-			if (image_va == 0) {
-				continue;
-			}
-			if (!read_pe_va(image, image_va, sprite->frames[0],
-					(size_t)sprite->width * sprite->height)) {
-				fprintf(stderr,
-					"Could not read embedded object pixels at %08x.\n",
-					(unsigned int)image_va);
-				return 0;
-			}
-			sprite->frame_count = 1;
-		} else {
-			int frame_count;
-			size_t registry_count;
-
-			sprite->is_one_shot = (uint8_t)(sprite_id >= 0x100);
-			if (sprite->is_one_shot) {
-				registry_count = sizeof(ANIMATIONS) /
-					sizeof(ANIMATIONS[0]);
-				if (!find_sprite_record(ANIMATIONS, registry_count,
-						(uint8_t)(sprite_id & 0xffU), &record_va)) {
-					fprintf(stderr, "No animation record for sprite %03x.\n",
-						(unsigned int)sprite_id);
-					return 0;
-				}
-			} else {
-				registry_count = sizeof(STATIC_SPRITES) /
-					sizeof(STATIC_SPRITES[0]);
-				if (!find_sprite_record(STATIC_SPRITES, registry_count,
-						(uint8_t)sprite_id, &record_va)) {
-					fprintf(stderr, "No static sprite record for sprite %03x.\n",
-						(unsigned int)sprite_id);
-					return 0;
-				}
-			}
-			if (!read_pe_va(image, record_va, first_entry,
-					sizeof(first_entry)) || first_entry[0] == 0) {
-				fprintf(stderr, "Invalid frame record for sprite %03x.\n",
-					(unsigned int)sprite_id);
-				return 0;
-			}
-			frame_count = load_sprite_frames(image, record_va,
-				sprite->width, sprite->height, &sprite->frames[0][0],
-				OBJECT_SPRITE_MAX_PIXELS, sprite->durations,
-				OBJECT_SPRITE_MAX_FRAMES);
-			if (frame_count <= 0) {
-				fprintf(stderr, "Could not load frames for sprite %03x.\n",
-					(unsigned int)sprite_id);
-				return 0;
-			}
-			if (frame_count == OBJECT_SPRITE_MAX_FRAMES) {
-				uint8_t next_duration;
-				if (!read_pe_va(image, record_va +
-						OBJECT_SPRITE_MAX_FRAMES * 5U,
-						&next_duration, 1) || next_duration != 0) {
-					fprintf(stderr,
-						"Too many frames for sprite %03x.\n",
-						(unsigned int)sprite_id);
-					return 0;
-				}
-			}
-			sprite->frame_count = (uint8_t)frame_count;
-		}
-		g_object_sprite_count++;
 	}
+	if (index < g_object_sprite_count) {
+		return 1;
+	}
+	if (g_object_sprite_count >= OBJECT_TEMPLATE_MAX) {
+		fprintf(stderr, "Too many object sprite templates.\n");
+		return 0;
+	}
+	sprite = &g_object_sprites[g_object_sprite_count];
+	memset(sprite, 0, sizeof(*sprite));
+	if (!read_pe_va(image, template_va, template_data,
+			sizeof(template_data))) {
+		fprintf(stderr, "Could not read object template %08x.\n",
+			(unsigned int)template_va);
+		return 0;
+	}
+	sprite_id = (uint16_t)(read_u16(template_data + 8) & 0x0fffU);
+	image_va = read_u32(template_data + 10);
+	sprite->width = template_data[0x17];
+	sprite->height = template_data[0x18];
+	sprite->template_va = template_va;
+	sprite->draw_dx = (int8_t)template_data[0x15];
+	sprite->draw_dy = (int8_t)template_data[0x16];
+	sprite->flip_h = (uint8_t)((template_data[9] & 0x80U) != 0);
+	sprite->flip_v = (uint8_t)((template_data[9] & 0x40U) != 0);
+	sprite->box_width = template_data[1];
+	sprite->box_height = template_data[2];
+	sprite->accel_x = template_data[3];
+	sprite->accel_y = template_data[4];
+	sprite->start_vx = (int8_t)template_data[6];
+	sprite->start_vy = (int8_t)template_data[7];
+	sprite->collides = template_data[0x10];
+	sprite->spawn_flags = template_data[0x36];
+	sprite->segment_count = 1;
+	if (template_data[0] == 1 && sprite->width != 0) {
+		sprite->segment_count = (uint8_t)(template_data[1] /
+			sprite->width);
+	}
+	if (sprite->width == 0 || sprite->height == 0 ||
+		sprite->width > OBJECT_SPRITE_MAX_WIDTH ||
+		sprite->height > OBJECT_SPRITE_MAX_HEIGHT) {
+		fprintf(stderr, "Invalid dimensions in object template %08x.\n",
+			(unsigned int)template_va);
+		return 0;
+	}
+	if (sprite_id == 0) {
+		if (image_va == 0) {
+			return 1;
+		}
+		if (!read_pe_va(image, image_va, sprite->frames[0],
+				(size_t)sprite->width * sprite->height)) {
+			fprintf(stderr,
+				"Could not read embedded object pixels at %08x.\n",
+				(unsigned int)image_va);
+			return 0;
+		}
+		sprite->frame_count = 1;
+	} else {
+		int frame_count;
+		size_t registry_count;
+
+		sprite->is_one_shot = (uint8_t)(sprite_id >= 0x100);
+		if (sprite->is_one_shot) {
+			registry_count = sizeof(ANIMATIONS) /
+				sizeof(ANIMATIONS[0]);
+			if (!find_sprite_record(ANIMATIONS, registry_count,
+					(uint8_t)(sprite_id & 0xffU), &record_va)) {
+				fprintf(stderr, "No animation record for sprite %03x.\n",
+					(unsigned int)sprite_id);
+				return 0;
+			}
+		} else {
+			registry_count = sizeof(STATIC_SPRITES) /
+				sizeof(STATIC_SPRITES[0]);
+			if (!find_sprite_record(STATIC_SPRITES, registry_count,
+					(uint8_t)sprite_id, &record_va)) {
+				fprintf(stderr, "No static sprite record for sprite %03x.\n",
+					(unsigned int)sprite_id);
+				return 0;
+			}
+		}
+		if (!read_pe_va(image, record_va, first_entry,
+				sizeof(first_entry)) || first_entry[0] == 0) {
+			fprintf(stderr, "Invalid frame record for sprite %03x.\n",
+				(unsigned int)sprite_id);
+			return 0;
+		}
+		frame_count = load_sprite_frames(image, record_va,
+			sprite->width, sprite->height, &sprite->frames[0][0],
+			OBJECT_SPRITE_MAX_PIXELS, sprite->durations,
+			OBJECT_SPRITE_MAX_FRAMES);
+		if (frame_count <= 0) {
+			fprintf(stderr, "Could not load frames for sprite %03x.\n",
+				(unsigned int)sprite_id);
+			return 0;
+		}
+		if (frame_count == OBJECT_SPRITE_MAX_FRAMES) {
+			uint8_t next_duration;
+			if (!read_pe_va(image, record_va +
+					OBJECT_SPRITE_MAX_FRAMES * 5U,
+					&next_duration, 1) || next_duration != 0) {
+				fprintf(stderr,
+					"Too many frames for sprite %03x.\n",
+					(unsigned int)sprite_id);
+				return 0;
+			}
+		}
+		sprite->frame_count = (uint8_t)frame_count;
+	}
+	g_object_sprite_count++;
 	return 1;
 }
 
@@ -553,6 +549,50 @@ static ObjectSprite *find_object_sprite(uint32_t template_va)
 		}
 	}
 	return NULL;
+}
+
+/* The placed object types, the templates enemies and pickups turn into
+   (death falls and sparkles), and the length of one-shot animations. */
+static int load_object_sprites(PeImage *image)
+{
+	size_t index;
+	int template_index;
+
+	memset(g_object_sprites, 0, sizeof(g_object_sprites));
+	g_object_sprite_count = 0;
+	memset(&g_object_templates, 0, sizeof(g_object_templates));
+	for (index = 0; index < OBJECT_ART_TEMPLATE_COUNT; index++) {
+		uint32_t template_va = OBJECT_ART_TEMPLATES[index].template_va;
+
+		if (!load_object_sprite(image, template_va)) {
+			return 0;
+		}
+		if (object_templates_load(&g_object_templates, template_va,
+				read_pe_va_callback, image) == NULL) {
+			fprintf(stderr, "Could not read object template %08x.\n",
+				(unsigned int)template_va);
+			return 0;
+		}
+	}
+	for (template_index = 0; template_index < g_object_templates.count;
+			template_index++) {
+		ObjectTemplate *tmpl = &g_object_templates.items[template_index];
+		const ObjectSprite *sprite;
+		int frame;
+
+		if (!load_object_sprite(image, tmpl->va)) {
+			return 0;
+		}
+		sprite = find_object_sprite(tmpl->va);
+		if (sprite != NULL && sprite->is_one_shot) {
+			tmpl->lifetime = 0;
+			for (frame = 0; frame < sprite->frame_count; frame++) {
+				tmpl->lifetime = (uint16_t)(tmpl->lifetime +
+					sprite->durations[frame]);
+			}
+		}
+	}
+	return 1;
 }
 
 static void object_sprites_tick(void)
@@ -577,7 +617,8 @@ static void object_sprites_tick(void)
 }
 
 static void blit_object_frame(Uint8 *pixels, int pitch, int width, int height,
-	const ObjectSprite *sprite, int left, int top, int flip_h, int flip_v)
+	const ObjectSprite *sprite, int frame, int left, int top, int flip_h,
+	int flip_v)
 {
 	int row;
 	int column;
@@ -585,7 +626,7 @@ static void blit_object_frame(Uint8 *pixels, int pitch, int width, int height,
 	for (row = 0; row < sprite->height; row++) {
 		int output_y = top + row;
 		int source_row = flip_v ? sprite->height - 1 - row : row;
-		const uint8_t *source = sprite->frames[sprite->current_frame] +
+		const uint8_t *source = sprite->frames[frame] +
 			(size_t)source_row * sprite->width;
 		if (output_y < 0 || output_y >= height) {
 			continue;
@@ -608,6 +649,15 @@ static void blit_object_frame(Uint8 *pixels, int pitch, int width, int height,
 static int quarter_to_pixel(int quarter)
 {
 	return (quarter + 2) / 4;          /* truncates like the original */
+}
+
+/* Unplaced objects are centred on their cell and stand on its bottom. */
+static void cell_sprite_origin(const ObjectSprite *sprite, int cell_x,
+	int cell_y, int *left, int *top)
+{
+	*left = cell_x * LEVEL_CELL_WIDTH +
+		(LEVEL_CELL_WIDTH - sprite->width) / 2;
+	*top = cell_y * LEVEL_CELL_HEIGHT + LEVEL_CELL_HEIGHT - sprite->height;
 }
 
 static uint8_t level_cell_flags(const DataLevelData *level,
@@ -719,12 +769,9 @@ static void draw_object_sprite(Uint8 *pixels, int pitch, int width, int height,
 		return;
 	}
 	if (!mapping->placed) {
-		left = cell_x * LEVEL_CELL_WIDTH - camera_x +
-			(LEVEL_CELL_WIDTH - sprite->width) / 2;
-		top = cell_y * LEVEL_CELL_HEIGHT - camera_y +
-			LEVEL_CELL_HEIGHT - sprite->height;
-		blit_object_frame(pixels, pitch, width, height, sprite, left, top,
-			0, 0);
+		cell_sprite_origin(sprite, cell_x, cell_y, &left, &top);
+		blit_object_frame(pixels, pitch, width, height, sprite,
+			sprite->current_frame, left - camera_x, top - camera_y, 0, 0);
 		return;
 	}
 
@@ -747,8 +794,50 @@ static void draw_object_sprite(Uint8 *pixels, int pitch, int width, int height,
 	top = quarter_to_pixel(y) + sprite->draw_dy - camera_y;
 	for (index = 0; index < count; index++) {
 		blit_object_frame(pixels, pitch, width, height, sprite,
-			left + index * sprite->width, top + sag[index],
-			sprite->flip_h, sprite->flip_v);
+			sprite->current_frame, left + index * sprite->width,
+			top + sag[index], sprite->flip_h, sprite->flip_v);
+	}
+}
+
+/* Frame of a one-shot animation that started age ticks ago. */
+static int one_shot_frame(const ObjectSprite *sprite, int age)
+{
+	int frame = 0;
+
+	while (frame + 1 < sprite->frame_count && age >= sprite->durations[frame]) {
+		age -= sprite->durations[frame];
+		frame++;
+	}
+	return frame;
+}
+
+/* Enemies and pickups from g_objects. Live ones are drawn like the other
+   unplaced objects; death falls and sparkles use their template's flips. */
+static void draw_level_object_list(Uint8 *pixels, int pitch, int width,
+	int height, int camera_x, int camera_y)
+{
+	int index;
+
+	for (index = 0; index < g_objects.count; index++) {
+		const LevelObject *object = &g_objects.items[index];
+		const ObjectSprite *sprite;
+		int effect = object->state == OBJECT_EFFECT;
+		int frame;
+
+		if (object->state == OBJECT_GONE) {
+			continue;
+		}
+		sprite = find_object_sprite(object->tmpl->va);
+		if (sprite == NULL || sprite->frame_count == 0) {
+			continue;
+		}
+		frame = sprite->is_one_shot ?
+			one_shot_frame(sprite, effect ? object->age : 0) :
+			sprite->current_frame;
+		blit_object_frame(pixels, pitch, width, height, sprite, frame,
+			quarter_to_pixel(object->x) + sprite->draw_dx - camera_x,
+			quarter_to_pixel(object->y) + sprite->draw_dy - camera_y,
+			effect && sprite->flip_h, effect && sprite->flip_v);
 	}
 }
 
@@ -794,6 +883,20 @@ static unsigned cell_object_type(const DataLevelData *level,
 	if (off + 8 > level->auxiliary_size) return 0;
 	d = level->auxiliary_bytes + off;
 	return d[6] == 0xff ? 0 : d[7];
+}
+
+/* The variant of an object comes from the type of the cell above it. */
+static const ObjectArtTemplate *cell_object_mapping(
+	const DataLevelData *level, const DataLevelMapView *map, int x, int y)
+{
+	unsigned type = cell_object_type(level, map, x, y);
+	unsigned above;
+
+	if (type == 0) {
+		return NULL;
+	}
+	above = cell_object_type(level, map, x, y - 1);
+	return object_art_find(type, above <= 0x0f ? above : 0);
 }
 
 static void anim_reset_for_level(const DataLevelData *level)
@@ -903,17 +1006,55 @@ static void draw_level_objects(const DataLevelData *level,
 	if (last_y > map->axis1_count) last_y = map->axis1_count;
 	for (y = first_y; y < last_y; y++) {
 		for (x = first_x; x < last_x; x++) {
-			unsigned type = cell_object_type(level, map, x, y);
-			unsigned above;
-			const ObjectArtTemplate *mapping;
+			const ObjectArtTemplate *mapping =
+				cell_object_mapping(level, map, x, y);
 
-			if (type == 0) continue;
-			above = cell_object_type(level, map, x, y - 1);
-			mapping = object_art_find(type, above <= 0x0f ? above : 0);
-			if (mapping != NULL) {
+			if (mapping != NULL && !object_template_is_interactive(
+					object_templates_find(&g_object_templates,
+						mapping->template_va))) {
 				draw_object_sprite((Uint8 *)canvas->pixels, canvas->pitch,
 					canvas->w, canvas->h, mapping, level, map, x, y,
 					camera_x, camera_y);
+			}
+		}
+	}
+	draw_level_object_list((Uint8 *)canvas->pixels, canvas->pitch,
+		canvas->w, canvas->h, camera_x, camera_y);
+}
+
+/* Enemies and pickups become g_objects entries with the box of their
+   template, placed where the cell draws their sprite. */
+static void build_level_objects(const DataLevelData *level)
+{
+	DataLevelMapView map;
+	int x, y;
+
+	objects_reset(&g_objects);
+	if (!data_level_map_view(&level->header, level->map_bytes,
+			level->map_size, &map)) {
+		return;
+	}
+	for (x = g_anim.columns; x < map.axis0_count; x++) {
+		for (y = 0; y < map.axis1_count; y++) {
+			const ObjectArtTemplate *mapping =
+				cell_object_mapping(level, &map, x, y);
+			const ObjectTemplate *tmpl;
+			const ObjectSprite *sprite;
+			int left, top;
+
+			if (mapping == NULL || mapping->placed) continue;
+			tmpl = object_templates_find(&g_object_templates,
+				mapping->template_va);
+			sprite = find_object_sprite(mapping->template_va);
+			if (!object_template_is_interactive(tmpl) || sprite == NULL) {
+				continue;
+			}
+			cell_sprite_origin(sprite, x, y, &left, &top);
+			if (objects_add(&g_objects, tmpl, x, y,
+					(left - sprite->draw_dx) * 4,
+					(top - sprite->draw_dy) * 4) == NULL) {
+				fprintf(stderr, "Too many objects in the level.\n");
+				return;
 			}
 		}
 	}
@@ -1102,15 +1243,16 @@ static const char *player_state_name(const Player *player)
 static void set_level_caption(int level_index, const DataLevelData *level,
 	const Player *player, int free_camera)
 {
-	char title[200];
+	char title[256];
 
 	sprintf(title,
-		"Charlie II level %d/%u | duck %d,%d %s%s | Arrows move, Space "
-		"jump, Ctrl slow, Down dive, Tab free camera, PgUp/PgDn level, "
-		"Home restart, Esc quit",
+		"Charlie II level %d/%u | duck %d,%d %s%s | hits %d score %lu "
+		"gems %u | Arrows move, Space jump, Ctrl slow, Down dive, Tab "
+		"free camera, PgUp/PgDn level, Home restart, Esc quit",
 		level_index + 1, (unsigned int)DATA_LEVEL_BUNDLE_COUNT,
 		player->x >> 2, player->y >> 2, player_state_name(player),
-		free_camera ? " [free camera]" : "");
+		free_camera ? " [free camera]" : "", player->health + 1,
+		(unsigned long)g_objects.score, (unsigned int)g_objects.gems);
 	(void)level;
 	SDL_WM_SetCaption(title, NULL);
 }
@@ -1126,6 +1268,7 @@ static int start_level_player(const DataLevelData *level, PlayerWorld *world)
 		fprintf(stderr, "Level has no player start marker.\n");
 	}
 	player_animate(&g_player, &g_player_assets);
+	build_level_objects(level);
 	return 1;
 }
 
@@ -1183,6 +1326,7 @@ static int run_level_viewer(DataArchive *archive, int initial_level,
 				goto cleanup;
 			}
 			anim_reset_for_level(&test_data);
+			build_level_objects(&test_data);
 			test_camera_x = 0x7fffffff;
 			test_camera_y = 0x7fffffff;
 			if (!clamp_level_camera(&test_data.header, &test_camera_x,
@@ -1240,6 +1384,7 @@ static int run_level_viewer(DataArchive *archive, int initial_level,
 				player_init(&g_player, &g_player_assets);
 				player_spawn(&g_player, &g_player_assets, &world);
 				player_animate(&g_player, &g_player_assets);
+				build_level_objects(&level);
 			} else if (event.type == SDL_KEYDOWN &&
 				event.key.keysym.sym == SDLK_TAB) {
 				free_camera = !free_camera;
@@ -1319,7 +1464,16 @@ static int run_level_viewer(DataArchive *archive, int initial_level,
 				next_player_tick = now;
 			}
 			while ((Sint32)(now - next_player_tick) >= 0) {
+				objects_interact(&g_objects, &g_object_templates, &g_player,
+					&g_player_assets);
 				player_update(&g_player, &g_player_assets, &world, &input);
+				if (g_player.restarted) {
+					/* Dying restarts the level, as Home does. */
+					g_player.restarted = 0;
+					build_level_objects(&level);
+				}
+				objects_update(&g_objects,
+					world.height * PLAYER_CELL_HEIGHT);
 				player_camera(&g_player, &g_player_assets, &world, 0);
 				player_animate(&g_player, &g_player_assets);
 				next_player_tick += PLAYER_TICK_MS;

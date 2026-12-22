@@ -30,6 +30,9 @@
 #define PLAYER_CELL_WIDTH 20
 #define PLAYER_CELL_HEIGHT 14
 
+/* FUN_004be210: a new game starts with two extra hits. */
+#define PLAYER_START_HEALTH 2
+
 /* Movement states (the original byte at 0x622d34). */
 enum {
 	PLAYER_STATE_STAND = 0,
@@ -215,7 +218,12 @@ typedef struct {
 	uint16_t mode_arg;
 	uint16_t mode_timer;
 	uint8_t died;
+	uint8_t restarted;           /* set when a death restarted the level */
 	uint32_t frame_counter;
+
+	int8_t health;               /* hits left; below 0 the duck dies */
+	int8_t max_health;
+	uint16_t invulnerable;       /* blink timer after a hit (0x622f04) */
 
 	int start_x;                 /* level start cell */
 	int start_y;
@@ -243,6 +251,10 @@ int player_spawn(Player *player, const PlayerAssets *assets,
 	const PlayerWorld *world);
 void player_update(Player *player, const PlayerAssets *assets,
 	const PlayerWorld *world, const PlayerInput *input);
+void player_hit_box(const Player *player, const PlayerAssets *assets,
+	int *left, int *top, int *right, int *bottom);
+void player_bounce(Player *player, int extra);
+int player_hurt(Player *player);
 void player_camera(Player *player, const PlayerAssets *assets,
 	const PlayerWorld *world, int reset);
 void player_animate(Player *player, const PlayerAssets *assets);
